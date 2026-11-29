@@ -291,7 +291,7 @@ func (a *sessionAgent) reviewFreshEyes(ctx context.Context, call SessionAgentCal
 	)
 	resp, err := ag.Stream(actx, fantasy.AgentStreamCall{
 		Prompt:  bundle,
-		Headers: sessionHeaders(call.SessionID),
+		Headers: sessionHeaders(call.SessionID, model.SessionAffinityHeader),
 	})
 	a.recordUsage(call.SessionID, resp)
 	if err != nil {

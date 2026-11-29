@@ -1968,12 +1968,13 @@ func (c *coordinator) buildModelFromSelection(ctx context.Context, modelCfg conf
 	}
 
 	return Model{
-		Model:        languageModel,
-		CatwalkCfg:   *catwalkModel,
-		ModelCfg:     modelCfg,
-		FlatRate:     providerCfg.FlatRate,
-		OAuth:        providerCfg.OAuthToken != nil,
-		ProviderName: providerCfg.Name,
+		Model:                 languageModel,
+		CatwalkCfg:            *catwalkModel,
+		ModelCfg:              modelCfg,
+		FlatRate:              providerCfg.FlatRate,
+		OAuth:                 providerCfg.OAuthToken != nil,
+		ProviderName:          providerCfg.Name,
+		SessionAffinityHeader: providerCfg.SessionAffinityHeader,
 	}, nil
 }
 

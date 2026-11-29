@@ -121,6 +121,9 @@ type ProviderConfig struct {
 	// lenient nounset, $(echo), or literal "") is omitted from the
 	// outgoing request rather than sent as "Header:".
 	ExtraHeaders map[string]string `json:"extra_headers,omitempty" jsonschema:"description=Additional HTTP headers to send with requests"`
+	// SessionAffinityHeader is the provider-specific header that carries a
+	// stable per-conversation token for routing and prompt-cache affinity.
+	SessionAffinityHeader string `json:"session_affinity_header,omitempty" jsonschema:"description=Header used to carry a stable conversation affinity token"`
 	// ExtraBody is merged verbatim into OpenAI-compatible request
 	// bodies. String values are NOT shell-expanded: this is a plain
 	// JSON passthrough so that arbitrary provider-extension fields

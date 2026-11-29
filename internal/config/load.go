@@ -511,6 +511,7 @@ func (c *Config) configureProviders(ctx context.Context, store *ConfigStore, env
 		prepared.Type = p.Type
 		prepared.Models = p.Models
 		prepared.ExtraHeaders = headers
+		prepared.SessionAffinityHeader = cmp.Or(config.SessionAffinityHeader, p.SessionAffinityHeader)
 		if prepared.ExtraParams == nil {
 			prepared.ExtraParams = make(map[string]string)
 		}

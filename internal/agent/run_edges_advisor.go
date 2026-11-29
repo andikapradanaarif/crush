@@ -72,7 +72,7 @@ func (a *sessionAgent) adviseOnEdge(ctx context.Context, call SessionAgentCall, 
 	)
 	resp, err := ag.Stream(actx, fantasy.AgentStreamCall{
 		Prompt:  evidence,
-		Headers: sessionHeaders(call.SessionID),
+		Headers: sessionHeaders(call.SessionID, model.SessionAffinityHeader),
 	})
 	// The advisor call is a real model invocation — count its usage
 	// like the run's own steps.

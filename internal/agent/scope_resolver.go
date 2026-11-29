@@ -247,7 +247,7 @@ func (r *llmScopeResolver) consult(ctx context.Context, model Model, prompt stri
 	)
 	resp, err := resAgent.Stream(ctx, fantasy.AgentStreamCall{
 		Prompt:  scopeResolverUserPrompt(prompt, cands),
-		Headers: sessionHeaders(r.sessionID),
+		Headers: sessionHeaders(r.sessionID, model.SessionAffinityHeader),
 	})
 	r.a.recordUsage(r.sessionID, resp)
 	if err != nil {
