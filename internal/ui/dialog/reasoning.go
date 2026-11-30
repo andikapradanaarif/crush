@@ -222,10 +222,17 @@ func (r *Reasoning) setReasoningItems() error {
 	}
 
 	// The session's effective model drives both the offered levels
-	// and the current marker — a session override can point at a
-	// different model than the configured slot.
+	// and the current marker. Resolution goes through the workspace
+	// so the whole pin chain applies — persisted override, in-memory
+	// pin, sticky last reply — not just the override row: a session
+	// stuck to its last reply's model would otherwise be offered the
+	// configured default's levels and silently re-pinned onto it.
 	selectedModel := cfg.Models[agentCfg.Model]
-	if r.sessionModel != nil {
+	if r.sessionID != "" && r.com.Workspace != nil {
+		if _, effective := r.com.Workspace.AgentSessionStatus(r.sessionID); effective.ModelCfg.Model != "" {
+			selectedModel = effective.ModelCfg
+		}
+	} else if r.sessionModel != nil {
 		selectedModel = *r.sessionModel
 	}
 	model := cfg.GetModel(selectedModel.Provider, selectedModel.Model)

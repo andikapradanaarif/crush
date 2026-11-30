@@ -2891,7 +2891,13 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 			// while the agent is busy.
 			configured := cfg.Models[agentCfg.Model]
 			sel := configured
-			if override := common.SessionModelOverride(m.session); override != nil {
+			// The effort pins on the session's effective model —
+			// the same sticky resolution the dialog offered levels
+			// for — so choosing an effort never moves the session
+			// off the model it actually runs on.
+			if _, effective := m.com.Workspace.AgentSessionStatus(m.session.ID); effective.ModelCfg.Model != "" {
+				sel = effective.ModelCfg
+			} else if override := common.SessionModelOverride(m.session); override != nil {
 				sel = *override
 			}
 			sel.ReasoningEffort = msg.Effort

@@ -107,7 +107,10 @@ func (c *CommandItem) Render(width int) string {
 		if c.focused {
 			descStyle = c.t.Dialog.SelectedItem
 		}
-		contentWidth := max(0, width-descStyle.GetHorizontalFrameSize()+1)
+		// The padded row must come out exactly width columns — wider
+		// re-wraps inside the list viewport and the extra row
+		// pushes the dialog's bottom border off a short terminal.
+		contentWidth := max(0, width-descStyle.GetHorizontalFrameSize())
 		description := ansi.Truncate(strings.TrimSpace(c.description), contentWidth, "...")
 		descVisWidth := lipgloss.Width(description)
 		gap := strings.Repeat(" ", max(0, contentWidth-descVisWidth))

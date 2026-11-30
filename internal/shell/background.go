@@ -54,7 +54,15 @@ type BackgroundShell struct {
 	// construction before the shell is published — never mutated —
 	// so readers need no lock; "" leaves the run on the
 	// ledger-baseline fallback.
-	HeadBefore  string
+	HeadBefore string
+
+	// ToolCallID is the bash call that started the job, stamped
+	// before the shell moves to the background and never mutated,
+	// so whichever path records the completion attributes the run
+	// to the call that produced it. Readers are gated behind
+	// MarkBackground or completion, both of which happen after the
+	// stamp in program order.
+	ToolCallID  string
 	ctx         context.Context
 	cancel      context.CancelFunc
 	stdout      *cappedBuffer

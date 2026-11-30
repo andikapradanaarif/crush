@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/crush/internal/agent/tools"
+	"github.com/charmbracelet/crush/internal/cmdlog"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/shell"
 )
@@ -16,9 +17,33 @@ import (
 // poll or block on the job. Jobs that finish together each deliver their
 // own report; the session lock serializes them into the next step.
 func (c *coordinator) reportJob(sessionID string, job *shell.BackgroundShell) {
+	ctx := context.Background()
+	// The report is the completion verdict most jobs get — the agent
+	// is told it can rely on reports instead of polling, so this is
+	// the path that must not lose the run to command memory.
+	// TakeRecorded keeps it exactly-once against the synchronous
+	// return, job_output, and job_kill consumers.
+	if c.cmdlog != nil && job.TakeRecorded() {
+		stdout, stderr, _, execErr := job.GetOutput()
+		interrupted := shell.IsInterrupt(execErr)
+		c.cmdlog.RecordRun(ctx, cmdlog.Run{
+			SessionID:   sessionID,
+			ToolCallID:  job.ToolCallID,
+			Command:     job.Command,
+			CWD:         job.Shell.GetWorkingDir(),
+			Stdout:      stdout,
+			Stderr:      stderr,
+			Err:         execErr,
+			ExitCode:    shell.ExitCode(execErr),
+			Ran:         shell.IsExitStatus(execErr),
+			Interrupted: interrupted,
+			HeadBefore:  job.HeadBefore,
+			Components:  job.Shell.TakeComponents(),
+		})
+	}
 	// The session may have been deleted while the job ran, and waking it
 	// would only build a model to fail on the missing row.
-	if _, err := c.sessions.Get(context.Background(), sessionID); err != nil {
+	if _, err := c.sessions.Get(ctx, sessionID); err != nil {
 		slog.Debug("Dropping a job report for a missing session", "job", job.ID, "session", sessionID, "error", err)
 		return
 	}

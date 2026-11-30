@@ -405,6 +405,7 @@ func executeBashCommand(ctx context.Context, params BashParams, execWorkingDir, 
 		if err != nil {
 			return fantasy.NewTextErrorResponse("Failed to start background shell: " + err.Error()), nil
 		}
+		bgShell.ToolCallID = toolCallID
 		bgShell.MarkBackground()
 
 		// Wait a short time to detect fast failures (blocked commands,
@@ -554,6 +555,7 @@ wait:
 	}
 
 	// Still running - keep as background job
+	bgShell.ToolCallID = toolCallID
 	bgShell.MarkBackground()
 	jobs.watch(scope, bgShell)
 	metadata := BashResponseMetadata{

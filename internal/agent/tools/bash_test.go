@@ -704,8 +704,13 @@ func TestJobOutput_CarriesPreRunHead(t *testing.T) {
 	ctx := context.WithValue(context.Background(), SessionIDContextKey, "test-session")
 
 	bgManager := shell.GetBackgroundShellManager()
-	bgShell, err := bgManager.Start(ctx, shell.JobScope{}, workingDir, nil, shell.CoreutilsTurtle, "echo done", "", config.DefaultMaxBackgroundJobs, "pre-sha")
+	// The tool resolves JobScope{Session: "test-session"} from the
+	// call context — start the shell in that scope and move it to
+	// the background, as the production bash tool does before the
+	// job becomes visible to job_output.
+	bgShell, err := bgManager.Start(ctx, shell.JobScope{Session: "test-session"}, workingDir, nil, shell.CoreutilsTurtle, "echo done", "", config.DefaultMaxBackgroundJobs, "pre-sha")
 	require.NoError(t, err)
+	bgShell.MarkBackground()
 	bgShell.Wait()
 	defer func() { _ = bgManager.Remove(bgShell.ID) }()
 

@@ -5,6 +5,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/charmbracelet/crush/internal/cmdlog"
+	"github.com/charmbracelet/crush/internal/config"
+	"github.com/charmbracelet/crush/internal/db"
+	"github.com/charmbracelet/crush/internal/params"
+	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/shell"
 	"github.com/stretchr/testify/require"
 )
@@ -49,4 +54,46 @@ func TestJobReport(t *testing.T) {
 		report := jobReport(finishedJob(t, "true", "quiet"), t.TempDir())
 		require.True(t, strings.HasSuffix(report.Output, "no output"), report.Output)
 	})
+}
+
+func TestReportJobRecordsRunOnce(t *testing.T) {
+	t.Parallel()
+
+	conn, err := db.Connect(t.Context(), t.TempDir())
+	require.NoError(t, err)
+	q := db.New(conn)
+	sessions := session.NewService(q, conn)
+	workingDir := t.TempDir()
+	cmdlogService := cmdlog.NewService(q, workingDir, params.DefaultMemory())
+	cfg, err := config.Init(t.Context(), t.TempDir(), "", false)
+	require.NoError(t, err)
+	c := &coordinator{cfg: cfg, sessions: sessions, cmdlog: cmdlogService}
+
+	m := shell.GetBackgroundShellManager()
+	job, err := m.Start(t.Context(), shell.JobScope{}, workingDir, nil, shell.CoreutilsTurtle, "echo reported", "report it", 50, "pre-sha")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = m.Kill(context.Background(), job.ID) })
+	job.ToolCallID = "call-originating"
+	job.MarkBackground()
+	job.Wait()
+
+	// The session is missing, so the report itself is dropped — but the
+	// run must reach command memory first, since the agent is told it
+	// can rely on reports instead of polling job_output.
+	c.reportJob("missing-session", job)
+
+	cmds, err := cmdlogService.ListCommands(t.Context(), 10)
+	require.NoError(t, err)
+	require.Len(t, cmds, 1, "the report path records the finished job")
+	require.Equal(t, "echo reported", cmds[0].CmdNorm)
+	require.Equal(t, "missing-session", cmds[0].LastSessionID)
+	require.Equal(t, "call-originating", cmds[0].LastToolCallID,
+		"the originating call, not a polling call, attributes the run")
+
+	// A competing consumer must not double-count: the record is taken.
+	require.False(t, job.TakeRecorded())
+	c.reportJob("missing-session", job)
+	cmds, err = cmdlogService.ListCommands(t.Context(), 10)
+	require.NoError(t, err)
+	require.Len(t, cmds, 1, "exactly once across repeated reports")
 }
