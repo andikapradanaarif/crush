@@ -56,6 +56,13 @@ func (c *busyCoordinator) SetSessionModelOverride(context.Context, string, confi
 	return nil
 }
 func (c *busyCoordinator) ClearSessionModelOverride(string) {}
+func (c *busyCoordinator) SetSessionModel(context.Context, string, config.SelectedModel) error {
+	return nil
+}
+
+func (c *busyCoordinator) SessionModel(context.Context, string) (agent.Model, error) {
+	return agent.Model{}, nil
+}
 func (c *busyCoordinator) AddNote(string, string)           {}
 func (c *busyCoordinator) SetHostContext(proto.HostContext) {}
 func (c *busyCoordinator) HostContext() proto.HostContext   { return proto.HostContext{} }

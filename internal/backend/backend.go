@@ -25,6 +25,7 @@ import (
 	"github.com/charmbracelet/crush/internal/projects"
 	"github.com/charmbracelet/crush/internal/proto"
 	"github.com/charmbracelet/crush/internal/pubsub"
+	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/skills"
 	"github.com/charmbracelet/crush/internal/version"
 	"github.com/google/uuid"
@@ -270,11 +271,10 @@ type Workspace struct {
 	// goes away. Stored themes are never mutated, only replaced.
 	hostTheme *proto.HostTheme
 
-	// rootCache memoizes [Backend.RootSessionID] resolutions, keyed by
-	// session ID. Session parentage is fixed at creation, so entries
-	// never go stale; the cache keeps a DB read per event per client
-	// off the SSE hot path.
-	rootCache sync.Map // map[string]string
+	// roots memoizes [Backend.RootSessionID] resolutions. Session
+	// parentage is fixed at creation, so entries never go stale; the
+	// cache keeps a DB read per event per client off the SSE hot path.
+	roots session.Roots
 
 	// modelOverrideMu serializes SetSessionModel calls — the
 	// pin/persist pair must stay ordered or a concurrent call can
@@ -538,9 +538,15 @@ func (b *Backend) CreateWorkspace(args proto.Workspace) (*Workspace, proto.Works
 		return nil, proto.Workspace{}, fmt.Errorf("failed to initialize config: %w", err)
 	}
 
-	cfg.Overrides().EnabledChannels = args.Channels
-	cfg.Overrides().PermissionMode = proto.ProtoModeToPermission(args.PermissionMode)
-	cfg.Overrides().Prompts = args.Prompts
+	cfg.UpdateOverrides(func(o *config.RuntimeOverrides) {
+		o.EnabledChannels = args.Channels
+		o.PermissionMode = proto.ProtoModeToPermission(args.PermissionMode)
+		if args.PermissionMode == "" {
+			// The client did not ask for a mode: start in the configured one.
+			o.PermissionMode = cfg.Config().Options.DefaultPermissionMode()
+		}
+		o.Prompts = args.Prompts
+	})
 
 	if err := createDotCrushDir(cfg.Config().Options.DataDirectory); err != nil {
 		return nil, proto.Workspace{}, fmt.Errorf("failed to create data directory: %w", err)
@@ -1552,10 +1558,13 @@ func joinMismatch(existing *Workspace, args proto.Workspace) error {
 func logFirstWinsMismatch(existing *Workspace, args proto.Workspace) {
 	existingCfg := existing.Cfg.Config()
 	existingChannels := existing.Cfg.Overrides().EnabledChannels
-	// Compare the internal modes so an unset request ("") matches the
-	// normalized default ("normal") instead of spuriously logging.
+	// Compare the internal modes. An unset request ("") asks for whatever
+	// mode the project starts in, so it never counts as a mismatch.
 	existingMode := existing.Cfg.Overrides().PermissionMode
-	requestedMode := proto.ProtoModeToPermission(args.PermissionMode)
+	requestedMode := existingMode
+	if args.PermissionMode != "" {
+		requestedMode = proto.ProtoModeToPermission(args.PermissionMode)
+	}
 	envDiffers := !stringSlicesEqual(existing.Env, args.Env)
 	if existingMode == requestedMode &&
 		existingCfg.Options.Debug == args.Debug &&

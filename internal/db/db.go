@@ -138,6 +138,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.getLatestCheckpointEntryStmt, err = db.PrepareContext(ctx, getLatestCheckpointEntry); err != nil {
 		return nil, fmt.Errorf("error preparing query GetLatestCheckpointEntry: %w", err)
 	}
+	if q.getLatestFileVersionByPathStmt, err = db.PrepareContext(ctx, getLatestFileVersionByPath); err != nil {
+		return nil, fmt.Errorf("error preparing query GetLatestFileVersionByPath: %w", err)
+	}
 	if q.getMapUsageStmt, err = db.PrepareContext(ctx, getMapUsage); err != nil {
 		return nil, fmt.Errorf("error preparing query GetMapUsage: %w", err)
 	}
@@ -267,14 +270,14 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.listCrushCommitSHAsStmt, err = db.PrepareContext(ctx, listCrushCommitSHAs); err != nil {
 		return nil, fmt.Errorf("error preparing query ListCrushCommitSHAs: %w", err)
 	}
+	if q.listDescendantSessionIDsStmt, err = db.PrepareContext(ctx, listDescendantSessionIDs); err != nil {
+		return nil, fmt.Errorf("error preparing query ListDescendantSessionIDs: %w", err)
+	}
 	if q.listFailurePartitionKeysStmt, err = db.PrepareContext(ctx, listFailurePartitionKeys); err != nil {
 		return nil, fmt.Errorf("error preparing query ListFailurePartitionKeys: %w", err)
 	}
 	if q.listFailuresByKeyStmt, err = db.PrepareContext(ctx, listFailuresByKey); err != nil {
 		return nil, fmt.Errorf("error preparing query ListFailuresByKey: %w", err)
-	}
-	if q.listFilesByPathStmt, err = db.PrepareContext(ctx, listFilesByPath); err != nil {
-		return nil, fmt.Errorf("error preparing query ListFilesByPath: %w", err)
 	}
 	if q.listFilesBySessionStmt, err = db.PrepareContext(ctx, listFilesBySession); err != nil {
 		return nil, fmt.Errorf("error preparing query ListFilesBySession: %w", err)
@@ -681,6 +684,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing getLatestCheckpointEntryStmt: %w", cerr)
 		}
 	}
+	if q.getLatestFileVersionByPathStmt != nil {
+		if cerr := q.getLatestFileVersionByPathStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getLatestFileVersionByPathStmt: %w", cerr)
+		}
+	}
 	if q.getMapUsageStmt != nil {
 		if cerr := q.getMapUsageStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing getMapUsageStmt: %w", cerr)
@@ -896,6 +904,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing listCrushCommitSHAsStmt: %w", cerr)
 		}
 	}
+	if q.listDescendantSessionIDsStmt != nil {
+		if cerr := q.listDescendantSessionIDsStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing listDescendantSessionIDsStmt: %w", cerr)
+		}
+	}
 	if q.listFailurePartitionKeysStmt != nil {
 		if cerr := q.listFailurePartitionKeysStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing listFailurePartitionKeysStmt: %w", cerr)
@@ -904,11 +917,6 @@ func (q *Queries) Close() error {
 	if q.listFailuresByKeyStmt != nil {
 		if cerr := q.listFailuresByKeyStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing listFailuresByKeyStmt: %w", cerr)
-		}
-	}
-	if q.listFilesByPathStmt != nil {
-		if cerr := q.listFilesByPathStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing listFilesByPathStmt: %w", cerr)
 		}
 	}
 	if q.listFilesBySessionStmt != nil {
@@ -1338,6 +1346,7 @@ type Queries struct {
 	getLastAssistantMessageBySessionStmt    *sql.Stmt
 	getLastSessionStmt                      *sql.Stmt
 	getLatestCheckpointEntryStmt            *sql.Stmt
+	getLatestFileVersionByPathStmt          *sql.Stmt
 	getMapUsageStmt                         *sql.Stmt
 	getMaxNotebookEventNumberStmt           *sql.Stmt
 	getMessageStmt                          *sql.Stmt
@@ -1381,9 +1390,9 @@ type Queries struct {
 	listCommandPartitionKeysStmt            *sql.Stmt
 	listCrushCommitPartitionKeysStmt        *sql.Stmt
 	listCrushCommitSHAsStmt                 *sql.Stmt
+	listDescendantSessionIDsStmt            *sql.Stmt
 	listFailurePartitionKeysStmt            *sql.Stmt
 	listFailuresByKeyStmt                   *sql.Stmt
-	listFilesByPathStmt                     *sql.Stmt
 	listFilesBySessionStmt                  *sql.Stmt
 	listHotReadFilesStmt                    *sql.Stmt
 	listLaterTurnEditPathsStmt              *sql.Stmt
@@ -1498,6 +1507,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		getLastAssistantMessageBySessionStmt:    q.getLastAssistantMessageBySessionStmt,
 		getLastSessionStmt:                      q.getLastSessionStmt,
 		getLatestCheckpointEntryStmt:            q.getLatestCheckpointEntryStmt,
+		getLatestFileVersionByPathStmt:          q.getLatestFileVersionByPathStmt,
 		getMapUsageStmt:                         q.getMapUsageStmt,
 		getMaxNotebookEventNumberStmt:           q.getMaxNotebookEventNumberStmt,
 		getMessageStmt:                          q.getMessageStmt,
@@ -1541,9 +1551,9 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		listCommandPartitionKeysStmt:            q.listCommandPartitionKeysStmt,
 		listCrushCommitPartitionKeysStmt:        q.listCrushCommitPartitionKeysStmt,
 		listCrushCommitSHAsStmt:                 q.listCrushCommitSHAsStmt,
+		listDescendantSessionIDsStmt:            q.listDescendantSessionIDsStmt,
 		listFailurePartitionKeysStmt:            q.listFailurePartitionKeysStmt,
 		listFailuresByKeyStmt:                   q.listFailuresByKeyStmt,
-		listFilesByPathStmt:                     q.listFilesByPathStmt,
 		listFilesBySessionStmt:                  q.listFilesBySessionStmt,
 		listHotReadFilesStmt:                    q.listHotReadFilesStmt,
 		listLaterTurnEditPathsStmt:              q.listLaterTurnEditPathsStmt,

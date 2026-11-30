@@ -851,7 +851,7 @@
         },
         "max_background_jobs": {
           "type": "integer",
-          "description": "How many background shell jobs may run at once. Jobs that have finished never count against it. 0 or negative restores the default.",
+          "description": "How many background shell jobs may run at once in each session. Jobs that have finished never count against it. Across all sessions at most 500 run at once, or this many if it is higher. 0 or negative restores the default.",
           "default": 50,
           "examples": [
             10,
@@ -973,6 +973,31 @@
           ],
           "description": "How core utilities run in Crush shells.",
           "default": "auto"
+        },
+        "cache_warming": {
+          "type": "boolean",
+          "description": "Keep the provider prompt cache warm while a tool runs for a long time by sending small background requests",
+          "default": false
+        },
+        "cache_warming_interval": {
+          "type": "integer",
+          "description": "Seconds a tool must run before each cache warming request. Keep it below the provider's cache lifetime.",
+          "default": 240,
+          "examples": [
+            240,
+            3000
+          ]
+        },
+        "default_mode": {
+          "type": "string",
+          "enum": [
+            "normal",
+            "yolo",
+            "sysadmin",
+            "plan"
+          ],
+          "description": "Mode Crush starts in. yolo and sysadmin skip permission prompts (sysadmin also allows dangerous commands), plan starts the planning agent. The -y and -yy flags and --normal take precedence over yolo and sysadmin. crush run ignores this setting.",
+          "default": "normal"
         }
       },
       "additionalProperties": false,
@@ -1300,6 +1325,15 @@
           ],
           "description": "Chat scrollbar visibility",
           "default": "default"
+        },
+        "scroll_speed": {
+          "type": "number",
+          "description": "Multiplier applied to mouse wheel scroll distance in the chat (1 is the default speed, lower values scroll slower, higher values scroll faster)",
+          "default": 1,
+          "examples": [
+            2,
+            3
+          ]
         },
         "mouse": {
           "type": "boolean",

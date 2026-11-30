@@ -7,7 +7,6 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"charm.land/x/nerdfont"
-	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/fsext"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/ui/common"
@@ -77,6 +76,8 @@ func (h *header) drawHeader(
 	hyperCredits *int,
 	gitBranch string,
 	runningSubAgents int,
+	backgroundJobs int,
+	contextWindow int64,
 ) {
 	t := h.com.Styles
 	if width != h.width || compact != h.compact {
@@ -108,6 +109,8 @@ func (h *header) drawHeader(
 		hyperCredits,
 		gitBranch,
 		runningSubAgents,
+		backgroundJobs,
+		contextWindow,
 	)
 
 	remainingWidth := width -
@@ -142,6 +145,8 @@ func renderHeaderDetails(
 	hyperCredits *int,
 	gitBranch string,
 	runningSubAgents int,
+	backgroundJobs int,
+	contextWindow int64,
 ) string {
 	t := com.Styles
 
@@ -155,14 +160,17 @@ func renderHeaderDetails(
 		)))
 	}
 
+	if backgroundJobs > 0 {
+		parts = append(parts, t.Header.Percentage.Render(backgroundJobsLabel(backgroundJobs)))
+	}
+
 	if lspErrorCount > 0 {
 		parts = append(parts, t.LSP.ErrorDiagnostic.Render(fmt.Sprintf("%s%d", nerdfont.Glyph(styles.LSPErrorIcon, "E"), lspErrorCount)))
 	}
 
-	agentCfg := com.Config().Agents[config.AgentCoder]
-	model := com.Config().GetModelByType(agentCfg.Model)
-	if model != nil && model.ContextWindow > 0 {
-		percentage := (float64(session.CompletionTokens+session.PromptTokens) / float64(model.ContextWindow)) * 100
+	// The window of the current session's model, which may not be the default.
+	if contextWindow > 0 {
+		percentage := (float64(session.CompletionTokens+session.PromptTokens) / float64(contextWindow)) * 100
 		percentageText := fmt.Sprintf("%d%%", int(percentage))
 		if session.EstimatedUsage {
 			percentageText = "~" + percentageText
@@ -205,4 +213,12 @@ func renderHeaderDetails(
 
 	result := cwd + metadata
 	return ansi.Truncate(result, max(0, availWidth), "…")
+}
+
+// backgroundJobsLabel counts background jobs, as in "1 job" or "3 jobs".
+func backgroundJobsLabel(n int) string {
+	if n == 1 {
+		return "1 job"
+	}
+	return fmt.Sprintf("%d jobs", n)
 }

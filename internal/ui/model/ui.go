@@ -95,6 +95,12 @@ const hyperCreditsPollInterval = 60 * time.Second
 // has to be polled to stay current.
 const gitBranchPollInterval = 5 * time.Second
 
+// gitBranchBlurredPollInterval replaces gitBranchPollInterval while the
+// terminal window is known to be unfocused. Each poll also wakes the TTL
+// backstop, which re-probes every workspace state and redraws, so an idle,
+// unfocused Crush polls rarely. The branch is read again on focus.
+const gitBranchBlurredPollInterval = 30 * time.Second
+
 // gitBranchFetchTimeout bounds one branch read. Locally this is a file
 // read; in client/server mode it is a request to the server.
 const gitBranchFetchTimeout = 10 * time.Second
@@ -222,8 +228,9 @@ type (
 		branch string
 	}
 
-	// gitBranchPollMsg is sent by the git branch poll timer.
-	gitBranchPollMsg struct{}
+	// gitBranchPollMsg is sent by the git branch poll timer. gen is the
+	// poll generation the timer was armed for.
+	gitBranchPollMsg struct{ gen uint64 }
 )
 
 // UI represents the main user interface model.
@@ -231,6 +238,10 @@ type UI struct {
 	com          *common.Common
 	session      *session.Session
 	sessionFiles []SessionFile
+
+	// wheelRemainder carries the fractional part of scaled wheel deltas so
+	// scroll speeds below 1 still accumulate into whole lines over time.
+	wheelRemainder float64
 
 	// keeps track of read files while we don't have a session id
 	sessionFileReads []string
@@ -286,6 +297,10 @@ type UI struct {
 	frameDirty       bool
 	frameSkipPut     bool
 	frameGCArmed     bool
+	// canvas is the screen buffer View draws into. It is reused across
+	// frames and only reallocated when the terminal size changes; Draw
+	// clears it before drawing anything.
+	canvas uv.ScreenBuffer
 	// planReadySessionID holds the session whose plan run emitted the
 	// plan-ready marker but has not been confirmed for execution yet. It
 	// lets the user reopen the handoff prompt after dismissing it.
@@ -310,6 +325,11 @@ type UI struct {
 	// bangMode tracks whether the editor is in bang (!) shell mode.
 	bangMode     bool
 	bangWasEmpty bool // true when bang prompt became empty on last keystroke
+
+	// sessionLoad tracks the latest session load, so a superseded one is
+	// never applied and the nested transcripts it reads after the apply
+	// do not lose the events that arrive meanwhile.
+	sessionLoad sessionLoad
 
 	// pendingBangCommand holds a shell command that was issued before
 	// the session finished loading. The loadSessionMsg handler creates
@@ -423,6 +443,9 @@ type UI struct {
 
 	// sidebarLogo keeps a cached version of the sidebar sidebarLogo.
 	sidebarLogo string
+	// sidebarFiles memoizes the sidebar's modified files section, which
+	// renders every changed file; see sidebarFilesSection.
+	sidebarFiles sidebarFilesCache
 
 	// Sidebar scroll state for virtual scrolling.
 	sidebarOffset           int  // current scroll offset in lines
@@ -489,11 +512,16 @@ type UI struct {
 	// runs this client did not start.
 	probedSession     string
 	probedSessionBusy bool
-	pillsView         string
+	// backgroundJobs is how many background shells the agent had running
+	// for probedSession as of the last busy probe.
+	backgroundJobs int
+	pillsView      string
 
-	// Todo spinner
-	todoSpinner    spinner.Model
-	todoIsSpinning bool
+	// todoIsSpinning animates the in-progress todo icon in the pills. Its
+	// frame is derived from the shared animation clock; lastTodoSpinnerFrame
+	// is the frame the pills were last rendered with.
+	todoIsSpinning       bool
+	lastTodoSpinnerFrame int
 
 	// pending is the turn this client sent; the placeholder items in the
 	// chat are derived from it by syncPendingItem.
@@ -528,8 +556,8 @@ type UI struct {
 	quitting      bool
 
 	// pinentryActive tracks whether the terminal is currently handed over
-	// to a pinentry dialog; pinentryTouchPending tracks whether the status
-	// bar shows the security key touch hint.
+	// to a pinentry dialog; pinentryTouchPending tracks the last
+	// touch state gpg reported, so repeated events do not re-show the hint.
 	pinentryActive       bool
 	pinentryTouchPending bool
 	// pinentryCtrlL tracks whether the active pinentry dialog is an
@@ -564,6 +592,10 @@ type UI struct {
 	// locally and a request in client/server mode, so renders take it from
 	// here rather than asking the workspace per frame.
 	gitBranch string
+	// gitBranchPollGen is the generation of the live branch poll timer. A
+	// tick from an older generation belongs to a superseded timer and is
+	// dropped, so restarting the poll never runs two timers at once.
+	gitBranchPollGen uint64
 
 	// nerdFonts reports whether the terminal renders Nerd Font glyphs.
 	nerdFonts bool
@@ -614,11 +646,6 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 		com.Styles.Completions.Match,
 	)
 
-	todoSpinner := spinner.New(
-		spinner.WithSpinner(spinner.MiniDot),
-		spinner.WithStyle(com.Styles.Pills.TodoSpinner),
-	)
-
 	// Attachments component
 	attachments := attachments.New(
 		attachments.NewRenderer(com.Styles.Attachments),
@@ -640,7 +667,6 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 		header:              header,
 		completions:         comp,
 		attachments:         attachments,
-		todoSpinner:         todoSpinner,
 		frames:              newFrameCache(frameCacheTTL, frameCacheMaxEntries),
 		lspStates:           make(map[string]workspace.LSPClientInfo),
 		mcpStates:           make(map[string]mcp.ClientInfo),
@@ -674,6 +700,11 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 		ui.agentModel = com.Workspace.AgentModel()
 	}
 	ui.mode = uiInputModeCode
+	if ui.agentModel.Agent == config.AgentPlan {
+		// The workspace opened in plan mode (options.default_mode), or
+		// another client of a server workspace is planning.
+		ui.mode = uiInputModePlan
+	}
 	ui.setEditorPrompt(permMode)
 	ui.randomizePlaceholders()
 	ui.textarea.Placeholder = ui.readyPlaceholder
@@ -785,12 +816,15 @@ func (m *UI) loadInitialSession() tea.Cmd {
 	case m.initialSessionID != "":
 		return m.loadSession(m.initialSessionID)
 	case m.continueLastSession:
+		// The load is registered here, on the event loop; the command only
+		// finds out which session it is for.
+		ctx, seq := m.beginSessionLoad()
 		return func() tea.Msg {
-			sessions, err := m.com.Workspace.ListSessions(context.Background())
+			sessions, err := m.com.Workspace.ListSessions(ctx)
 			if err != nil || len(sessions) == 0 {
 				return nil
 			}
-			return m.loadSession(sessions[0].ID)()
+			return m.sessionLoadCmd(ctx, seq, sessions[0].ID)()
 		}
 	default:
 		return nil
@@ -912,6 +946,25 @@ func (m *UI) loadCustomCommands() tea.Cmd {
 	}
 }
 
+// scaledWheelLines converts a coalesced wheel delta into whole scroll lines
+// using the configured scroll speed multiplier. Fractional results below one
+// line are accumulated so sub-1 speeds still scroll over successive events.
+// A change of scroll direction drops the leftover fraction, matching the
+// wheel filter restarting its count on a direction flip.
+func (m *UI) scaledWheelLines(delta float64) int {
+	speed := config.DefaultScrollSpeed
+	if cfg := m.com.Config(); cfg != nil && cfg.Options != nil {
+		speed = cfg.Options.TUI.ScrollSpeedValue()
+	}
+	if m.wheelRemainder != 0 && (delta > 0) != (m.wheelRemainder > 0) {
+		m.wheelRemainder = 0
+	}
+	scaled := delta*speed + m.wheelRemainder
+	lines := int(scaled)
+	m.wheelRemainder = scaled - float64(lines)
+	return lines
+}
+
 // applyChatScroll scrolls the chat by lines and, if the selection is then
 // outside the viewport, moves it to the nearest visible edge. The selection
 // is moved rather than scrolled to so a large coalesced delta is applied in
@@ -960,7 +1013,15 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case uv.UnknownOscEvent:
 		m.updateNotificationBackend()
 	case tea.FocusMsg:
+		slowPoll := m.gitBranchPollDelay() == gitBranchBlurredPollInterval
 		m.notifyWindowFocused = true
+		if slowPoll {
+			// The branch poll slowed down while unfocused: catch up on
+			// checkouts made in the meantime and restart the poll at the
+			// regular interval, superseding the slow timer.
+			m.gitBranchPollGen++
+			cmds = append(cmds, m.fetchGitBranch(), m.gitBranchTicker())
+		}
 	case tea.BlurMsg:
 		m.notifyWindowFocused = false
 	case dialog.CollapseInlineMsg:
@@ -1011,6 +1072,11 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, cmd)
 		}
 	case loadSessionMsg:
+		if msg.seq != m.sessionLoad.seq {
+			// A newer load (or leaving the session) superseded this one;
+			// applying it would show a session the user has moved away from.
+			break
+		}
 		if m.forceCompactMode {
 			m.isCompact = true
 		}
@@ -1044,10 +1110,12 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		cmds = append(cmds, m.startLSPs(msg.lspFilePaths()))
 		msgs := msg.messages
-		if cmd := m.setSessionMessages(msgs); cmd != nil {
+		if cmd := m.setSessionMessagesWithBusy(msgs, msg.dispatchBusy); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
-		if cmd := m.restoreModelFromSession(msgs); cmd != nil {
+		// The nested agent transcripts are read now, after the transcript
+		// is up, and attached when they land.
+		if cmd := m.loadNestedTranscriptsCmd(msgs); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 		if cmd := m.autoExpandPillsIfReasonable(); cmd != nil {
@@ -1063,7 +1131,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// only start spinner if there is an in-progress todo
 			if m.isAgentBusy() {
 				m.todoIsSpinning = true
-				cmds = append(cmds, m.todoSpinner.Tick)
 			}
 			m.updateLayoutAndSize()
 		}
@@ -1072,13 +1139,14 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, m.loadPromptHistory())
 		m.updateLayoutAndSize()
 
-	case sessionFilesUpdatesMsg:
-		m.sessionFiles = msg.sessionFiles
-		var paths []string
-		for _, f := range msg.sessionFiles {
-			paths = append(paths, f.LatestVersion.Path)
+	case nestedTranscriptsMsg:
+		if cmd := m.applyNestedTranscripts(msg); cmd != nil {
+			cmds = append(cmds, cmd)
 		}
-		cmds = append(cmds, m.startLSPs(paths))
+
+	case sessionFilesUpdatesMsg:
+		cmds = append(cmds, m.startLSPs(newSessionFilePaths(m.sessionFiles, msg.sessionFiles)))
+		m.sessionFiles = msg.sessionFiles
 
 	case modeSwitchedMsg:
 		m.modeSwitching = false
@@ -1167,7 +1235,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.session = &msg.Payload
 			if !prevHasInProgress && hasInProgressTodo(m.session.Todos) {
 				m.todoIsSpinning = true
-				cmds = append(cmds, m.todoSpinner.Tick)
 			}
 			// The pills panel reserves vertical space that the chat area
 			// must yield. Recompute the layout whenever that footprint
@@ -1190,6 +1257,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.Payload.SessionID != m.session.ID {
 			// This might be a child session message from an agent tool.
+			m.bufferChildSessionEvent(msg)
 			if cmd := m.handleChildSessionMessage(msg); cmd != nil {
 				cmds = append(cmds, cmd)
 			}
@@ -1220,7 +1288,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// start the spinner if there is a new message
 		if hasInProgressTodo(m.session.Todos) && m.isAgentBusy() && !m.todoIsSpinning {
 			m.todoIsSpinning = true
-			cmds = append(cmds, m.todoSpinner.Tick)
 		}
 		// stop the spinner if the agent is not busy anymore
 		if m.todoIsSpinning && !m.isAgentBusy() {
@@ -1541,15 +1608,15 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(cmds...)
 		}
 
-		// Otherwise handle mouse wheel for chat. Use the coalesced delta
-		// directly as the line count. Terminals like Ghostty send DeltaY=3
-		// per physical wheel tick (matching their native scrollback), while
-		// others send DeltaY=1.
+		// Otherwise handle mouse wheel for chat. The coalesced delta is
+		// scaled by the configured scroll speed before being used as the line
+		// count. Terminals like Ghostty send DeltaY=3 per physical wheel tick
+		// (matching their native scrollback), while others send DeltaY=1.
 		switch m.state {
 		case uiChat:
 			// When sidebar is focused, route wheel events to sidebar scrolling.
 			if m.focus == uiFocusSidebar {
-				lines := int(msg.DeltaY)
+				lines := m.scaledWheelLines(msg.DeltaY)
 				if lines != 0 {
 					m.sidebarOffset = max(0, min(m.sidebarOffset+lines, m.sidebarMaxOffsetVal))
 					m.sidebarScrollbarSeq++
@@ -1561,7 +1628,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if msg.DeltaX != 0 {
 				m.chat.ScrollSelectedShellHorizontal(int(msg.DeltaX))
 			}
-			lines := int(msg.DeltaY)
+			lines := m.scaledWheelLines(msg.DeltaY)
 			if lines == 0 {
 				break
 			}
@@ -1597,14 +1664,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.dialog.HasDialogs() {
 			// route to dialog
 			if cmd := m.handleDialogMsg(msg); cmd != nil {
-				cmds = append(cmds, cmd)
-			}
-		}
-		if m.state == uiChat && m.hasSession() && hasInProgressTodo(m.session.Todos) && m.todoIsSpinning {
-			var cmd tea.Cmd
-			m.todoSpinner, cmd = m.todoSpinner.Update(msg)
-			if cmd != nil {
-				m.renderPills()
 				cmds = append(cmds, cmd)
 			}
 		}
@@ -1692,7 +1751,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case nerdFontsMsg:
 		m.nerdFonts = bool(msg)
 	case gitBranchPollMsg:
-		cmds = append(cmds, m.fetchGitBranch(), m.gitBranchTicker())
+		if cmd := m.handleGitBranchPoll(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 	case util.InfoMsg:
 		if msg.Type == util.InfoTypeError {
 			slog.Error("Error reported", "error", msg.Msg)
@@ -1825,10 +1886,11 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 // ensureAnimating arms the shared clock while a visible transcript item is
-// spinning or a subagent is running, whose spinners live in the chrome.
+// spinning, a subagent is running or the todo pill is spinning. The latter
+// two spinners live in the chrome.
 func (m *UI) ensureAnimating() tea.Cmd {
 	return m.animClock.ensure(func() bool {
-		return m.subAgentsRunning > 0 || m.chat.hasVisibleAnimation()
+		return m.subAgentsRunning > 0 || m.chat.hasVisibleAnimation() || m.todoSpinnerVisible()
 	})
 }
 
@@ -1841,10 +1903,11 @@ func (m *UI) handleAnimTick(msg animTickMsg) {
 		m.markScrollOnly()
 		return
 	}
-	if !m.chat.advanceVisible() && m.subAgentsRunning == 0 {
+	todoMoved := m.todoSpinnerVisible() && spinnerFrameIndex(m.animClock.clock()) != m.lastTodoSpinnerFrame
+	if !m.chat.advanceVisible() && m.subAgentsRunning == 0 && !todoMoved {
 		// Nothing moved on screen, so the frame can be reused. It cannot be
-		// when the header is spinning: that spinner is outside the list and
-		// reusing the frame would freeze it.
+		// when the header or the todo pill is spinning: those spinners are
+		// outside the list and reusing the frame would freeze them.
 		m.markScrollOnly()
 		return
 	}
@@ -1853,8 +1916,18 @@ func (m *UI) handleAnimTick(msg animTickMsg) {
 	}
 }
 
-// setSessionMessages sets the messages for the current session in the chat
+// setSessionMessages sets the messages for the current session in the chat,
+// treating every dispatch as finished.
 func (m *UI) setSessionMessages(msgs []message.Message) tea.Cmd {
+	return m.setSessionMessagesWithBusy(msgs, nil)
+}
+
+// setSessionMessagesWithBusy sets the messages for the current session in
+// the chat. dispatchBusy is what the session load probed off the event loop
+// for the open dispatches (see probeOpenDispatches), so nothing here queries
+// the workspace. The nested tools of agent tool calls are attached later,
+// by applyNestedTranscripts.
+func (m *UI) setSessionMessagesWithBusy(msgs []message.Message, dispatchBusy map[string]bool) tea.Cmd {
 	var cmds []tea.Cmd
 	// Build tool result map to link tool calls with their results
 	msgPtrs := make([]*message.Message, len(msgs))
@@ -1884,15 +1957,15 @@ func (m *UI) setSessionMessages(msgs []message.Message) tea.Cmd {
 		}
 	}
 
-	// Load nested tool calls for agent/agentic_fetch tools.
-	m.loadNestedToolCalls(items)
+	// Nested tools of agent tool calls attach later, in
+	// applyNestedTranscripts, when the async read lands.
 	m.applyPendingToolResults(items)
 	// A rebuild pairs every stored result via toolResultMap; anything
 	// still stashed has no item and cannot arrive later — drop it.
 	clear(m.pendingToolResults)
 	m.setMessagePlanFlags(items)
 	replayDispatchReports(items, msgPtrs, func(messageID, toolCallID string) bool {
-		return m.com.Workspace.AgentIsSessionBusy(m.com.Workspace.CreateAgentToolSessionID(messageID, toolCallID))
+		return dispatchBusy[m.com.Workspace.CreateAgentToolSessionID(messageID, toolCallID)]
 	})
 
 	// If the user switches between sessions while the agent is working we
@@ -2006,8 +2079,14 @@ func (m *UI) handleConnectionEvent(msg workspace.ConnectionEvent) []tea.Cmd {
 	return cmds
 }
 
-// loadNestedToolCalls recursively loads nested tool calls for agent/agentic_fetch tools.
-func (m *UI) loadNestedToolCalls(items []chat.MessageItem) {
+// loadNestedToolCalls recursively attaches nested tool calls to
+// agent/agentic_fetch tools, building them from the nested transcripts the
+// session load read off the event loop (see loadNestedTranscripts). A tool
+// with no transcript keeps the nested tools it has.
+//
+// A dispatch nested inside another agent is never the latest dispatch of
+// the session, so like replayDispatchReports it is settled here.
+func (m *UI) loadNestedToolCalls(items []chat.MessageItem, transcripts map[string][]message.Message) {
 	for _, item := range items {
 		nestedContainer, ok := item.(chat.NestedToolContainer)
 		if !ok {
@@ -2024,9 +2103,8 @@ func (m *UI) loadNestedToolCalls(items []chat.MessageItem) {
 		// Get the agent tool session ID.
 		agentSessionID := m.com.Workspace.CreateAgentToolSessionID(messageID, tc.ID)
 
-		// Fetch nested messages.
-		nestedMsgs, err := m.com.Workspace.ListMessages(context.Background(), agentSessionID)
-		if err != nil || len(nestedMsgs) == 0 {
+		nestedMsgs := transcripts[agentSessionID]
+		if len(nestedMsgs) == 0 {
 			continue
 		}
 
@@ -2047,6 +2125,9 @@ func (m *UI) loadNestedToolCalls(items []chat.MessageItem) {
 					if simplifiable, ok := nestedToolItem.(chat.Compactable); ok {
 						simplifiable.SetCompact(true)
 					}
+					if dispatch, ok := nestedToolItem.(*chat.AgentToolMessageItem); ok && dispatch.DispatchLabel() != "" {
+						dispatch.MarkDispatchReported()
+					}
 					nestedTools = append(nestedTools, nestedToolItem)
 				}
 			}
@@ -2057,7 +2138,7 @@ func (m *UI) loadNestedToolCalls(items []chat.MessageItem) {
 		for i, nt := range nestedTools {
 			nestedMessageItems[i] = nt
 		}
-		m.loadNestedToolCalls(nestedMessageItems)
+		m.loadNestedToolCalls(nestedMessageItems, transcripts)
 
 		// Set nested tools on the parent.
 		nestedContainer.SetNestedTools(nestedTools)
@@ -2105,8 +2186,8 @@ func (m *UI) appendSessionMessage(msg message.Message) tea.Cmd {
 		// the user speaking, so it does not move the last-user mark. It
 		// does end the dispatch item's spinner, since the report landing
 		// is the only signal that the subagent finished.
-		if reports := msg.SubAgentReports(); len(reports) > 0 {
-			for _, report := range reports {
+		if msg.HasSubAgentReport() {
+			for _, report := range msg.DispatchReports() {
 				m.markDispatchReported(report.Label)
 			}
 		} else {
@@ -3043,90 +3124,42 @@ func (m *UI) fetchGitBranch() tea.Cmd {
 
 // gitBranchTicker schedules the next git branch poll.
 func (m *UI) gitBranchTicker() tea.Cmd {
-	return tea.Tick(gitBranchPollInterval, func(time.Time) tea.Msg {
-		return gitBranchPollMsg{}
+	gen := m.gitBranchPollGen
+	return tea.Tick(m.gitBranchPollDelay(), func(time.Time) tea.Msg {
+		return gitBranchPollMsg{gen: gen}
 	})
 }
 
-// restoreModelFromSession checks the last assistant message in the
-// loaded session and, if it used a different provider/model than the
-// current config, restores that model/provider provided it is still
-// available. Returns a tea.Cmd that rebuilds the agent models if a
-// switch was made, or nil if no switch was needed.
-func (m *UI) restoreModelFromSession(msgs []message.Message) tea.Cmd {
-	var lastAssistant *message.Message
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role == message.Assistant && !msgs[i].IsSummaryMessage {
-			lastAssistant = &msgs[i]
-			break
-		}
-	}
-	if lastAssistant == nil || lastAssistant.Provider == "" || lastAssistant.Model == "" {
+// handleGitBranchPoll reads the branch and re-arms the poll timer, unless
+// the tick belongs to a superseded timer.
+func (m *UI) handleGitBranchPoll(msg gitBranchPollMsg) tea.Cmd {
+	if msg.gen != m.gitBranchPollGen {
 		return nil
 	}
+	return tea.Batch(m.fetchGitBranch(), m.gitBranchTicker())
+}
 
-	cfg := m.com.Config()
-	if cfg == nil {
-		return nil
+// gitBranchPollDelay is the delay before the next git branch poll. It is
+// longer while the window is known to be unfocused; terminals that do not
+// report focus always poll at the regular interval.
+func (m *UI) gitBranchPollDelay() time.Duration {
+	if m.caps.ReportFocusEvents && !m.notifyWindowFocused {
+		return gitBranchBlurredPollInterval
 	}
-
-	currentLarge := cfg.Models[config.SelectedModelTypeLarge]
-	if currentLarge.Provider == lastAssistant.Provider && currentLarge.Model == lastAssistant.Model {
-		return nil
-	}
-
-	if !cfg.IsModelAvailable(lastAssistant.Provider, lastAssistant.Model) {
-		slog.Debug("Skipping model restoration: provider/model not available",
-			"provider", lastAssistant.Provider,
-			"model", lastAssistant.Model)
-		return nil
-	}
-
-	selectedModel := config.SelectedModel{
-		Provider: lastAssistant.Provider,
-		Model:    lastAssistant.Model,
-	}
-	if err := m.com.Workspace.UpdatePreferredModel(config.ScopeGlobal, config.SelectedModelTypeLarge, selectedModel); err != nil {
-		slog.Error("Failed to restore model from session", "error", err)
-		return nil
-	}
-
-	m.applyThemeForProvider(lastAssistant.Provider)
-
-	if _, ok := cfg.Models[config.SelectedModelTypeSmall]; !ok {
-		smallModel := m.com.Workspace.GetDefaultSmallModel(lastAssistant.Provider)
-		if err := m.com.Workspace.UpdatePreferredModel(config.ScopeGlobal, config.SelectedModelTypeSmall, smallModel); err != nil {
-			slog.Error("Failed to set small model during session restore", "error", err)
-		}
-	}
-
-	return m.updateAgentModelCmd(func() tea.Msg {
-		if err := m.com.Workspace.UpdateAgentModel(context.TODO()); err != nil {
-			return util.ReportError(err)()
-		}
-		slog.Info("Restored model from session",
-			"provider", lastAssistant.Provider,
-			"model", lastAssistant.Model)
-		return nil
-	})
+	return gitBranchPollInterval
 }
 
 // updateCoderModel applies change to the coder model's settings, saves them
 // and rebuilds the agent's models. change returns the message to report.
 func (m *UI) updateCoderModel(change func(*config.SelectedModel) string) tea.Cmd {
-	cfg := m.com.Config()
-	if cfg == nil {
-		return util.ReportError(errors.New("configuration not found"))
-	}
-
-	agentCfg, ok := cfg.Agents[config.AgentCoder]
+	current, ok := m.currentModel()
 	if !ok {
 		return util.ReportError(errors.New("agent configuration not found"))
 	}
 
-	model := cfg.Models[agentCfg.Model]
+	model := current.ModelCfg
 	info := change(&model)
-	if err := m.com.Workspace.UpdatePreferredModel(config.ScopeGlobal, agentCfg.Model, model); err != nil {
+	if err := saveModelPick(m.com.Workspace, m.currentSessionID(), config.SelectedModelTypeLarge, model); err != nil {
 		return util.ReportError(err)
 	}
 
@@ -3227,7 +3260,13 @@ func (m *UI) handleSelectModel(msg dialog.ActionSelectModel) tea.Cmd {
 		}
 	}
 
-	if err := m.com.Workspace.UpdatePreferredModel(config.ScopeGlobal, msg.ModelType, msg.Model); err != nil {
+	// A large pick also switches the session it was made in; other
+	// sessions keep their models.
+	sessionID := ""
+	if msg.ModelType == config.SelectedModelTypeLarge && !isOnboarding {
+		sessionID = m.currentSessionID()
+	}
+	if err := saveModelPick(m.com.Workspace, sessionID, msg.ModelType, msg.Model); err != nil {
 		cmds = append(cmds, util.ReportError(err))
 	} else {
 		if msg.ModelType == config.SelectedModelTypeLarge {
@@ -3944,6 +3983,8 @@ func (m *UI) drawHeader(scr uv.Screen, area uv.Rectangle) {
 		m.hyperCredits,
 		m.gitBranchLabel(),
 		m.subAgentsRunning,
+		m.backgroundJobs,
+		m.currentContextWindow(),
 	)
 }
 
@@ -3967,7 +4008,8 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		m.updateSidebarScrollState()
 	}
 
-	// Clear the screen first
+	// Clear the screen first. View reuses its canvas between frames, so
+	// nothing may be drawn before this clear.
 	screen.Clear(scr)
 
 	switch m.state {
@@ -4094,12 +4136,7 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		}
 
 		if m.activeInline != nil {
-			if cur := m.inlineCursor; cur != nil {
-				cur.X++                        // Adjust for app margins
-				cur.Y += m.layout.editor.Min.Y // Inline editor draws from area top
-				return cur
-			}
-			return nil
+			return m.inlineEditorCursor()
 		}
 
 		if m.textarea.Focused() {
@@ -4110,6 +4147,24 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		}
 	}
 	return nil
+}
+
+// inlineEditorCursor places the cursor the active inline editor drew
+// on screen, or returns nil when it falls outside the editor area, so a
+// squeezed editor never shows its cursor on the help line or off screen.
+func (m *UI) inlineEditorCursor() *tea.Cursor {
+	cur := m.inlineCursor
+	if cur == nil {
+		return nil
+	}
+	editor := m.layout.editor
+	if cur.X < 0 || cur.X >= editor.Dx() || cur.Y < 0 || cur.Y >= editor.Dy() {
+		return nil
+	}
+	placed := *cur
+	placed.X++               // Adjust for app margins
+	placed.Y += editor.Min.Y // Inline editor draws from area top
+	return &placed
 }
 
 // mouseMode determines the Bubble Tea mouse reporting mode to request for
@@ -4151,7 +4206,13 @@ func (m *UI) View() tea.View {
 		}
 	}
 
-	canvas := uv.NewScreenBuffer(m.width, m.height)
+	// Reuse the canvas between frames: a full-screen buffer is the largest
+	// allocation of a frame. This relies on Draw clearing the screen
+	// before it draws anything.
+	if m.canvas.RenderBuffer == nil || m.canvas.Width() != m.width || m.canvas.Height() != m.height {
+		m.canvas = uv.NewScreenBuffer(m.width, m.height)
+	}
+	canvas := m.canvas
 	v.Cursor = m.Draw(canvas, canvas.Bounds())
 
 	content := strings.ReplaceAll(canvas.Render(), "\r\n", "\n") // normalize newlines
@@ -4492,51 +4553,6 @@ func (m *UI) inlineFocusHelp() key.Binding {
 	return tab
 }
 
-func (m *UI) currentModelSupportsImages() bool {
-	cfg := m.com.Config()
-	if cfg == nil {
-		return false
-	}
-	agentCfg, ok := cfg.Agents[config.AgentCoder]
-	if !ok {
-		return false
-	}
-	model := cfg.GetModelByType(agentCfg.Model)
-	return model != nil && model.Capabilities.Vision
-}
-
-func (m *UI) currentModelSupportsAudio() bool {
-	cfg := m.com.Config()
-	if cfg == nil {
-		return false
-	}
-	agentCfg, ok := cfg.Agents[config.AgentCoder]
-	if !ok {
-		return false
-	}
-	model := cfg.GetModelByType(agentCfg.Model)
-	return model != nil && model.Capabilities.Audio
-}
-
-// currentModelMaxAttachments returns the maximum number of attachments the
-// current model accepts in a single request. Zero means the provider does
-// not enforce a hard limit.
-func (m *UI) currentModelMaxAttachments() int {
-	cfg := m.com.Config()
-	if cfg == nil {
-		return 0
-	}
-	agentCfg, ok := cfg.Agents[config.AgentCoder]
-	if !ok {
-		return 0
-	}
-	model := cfg.GetModelByType(agentCfg.Model)
-	if model == nil {
-		return 0
-	}
-	return model.MaxAttachments
-}
-
 // attachmentsLimitReached reports whether the current model's attachment
 // limit is already exhausted by the pending attachments.
 func (m *UI) attachmentsLimitReached() bool {
@@ -4807,12 +4823,21 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 		// editor
 		// ------
 		// help
+		// The blank row above the header is the first thing a short
+		// terminal gives up, before any landing content, and only when
+		// the full landing layout does not fit without it.
+		mainRows := appRect.Dy() - landingHeaderHeight - editorHeight
+		modelRows := lipgloss.Height(m.modelInfo(appRect.Dx()))
+		if appRect.Min.Y > area.Min.Y && mainRows < landingFullHeight(modelRows) {
+			appRect.Min.Y--
+		}
 		var headerRect, mainRect image.Rectangle
 		layout.Vertical(
 			layout.Len(landingHeaderHeight),
 			layout.Fill(1),
 		).Split(appRect).Assign(&headerRect, &mainRect)
 		var editorRect image.Rectangle
+		editorHeight := m.fitInlineEditorHeight(editorHeight, mainRect.Dy(), 0)
 		layout.Vertical(
 			layout.Len(mainRect.Dy()-editorHeight),
 			layout.Fill(1),
@@ -4852,6 +4877,7 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 			// Add one line gap between header and main content
 			mainRect.Min.Y += 1
 			var editorRect image.Rectangle
+			editorHeight := m.fitInlineEditorHeight(editorHeight, mainRect.Dy(), inlineChatReserve)
 			layout.Vertical(
 				layout.Len(mainRect.Dy()-editorHeight),
 				layout.Fill(1),
@@ -4871,8 +4897,9 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 			} else {
 				uiLayout.main = mainRect
 			}
-			// Add bottom margin to main
-			uiLayout.main.Max.Y -= 1
+			// Add bottom margin to main, without inverting a main pane
+			// the editor already squeezed to nothing.
+			uiLayout.main.Max.Y = max(uiLayout.main.Min.Y, uiLayout.main.Max.Y-1)
 			uiLayout.editor = editorRect
 		} else {
 			// Layout
@@ -4894,6 +4921,7 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 			// Add padding left
 			sideRect.Min.X += 1
 			var editorRect image.Rectangle
+			editorHeight := m.fitInlineEditorHeight(editorHeight, mainRect.Dy(), inlineChatReserve)
 			layout.Vertical(
 				layout.Len(mainRect.Dy()-editorHeight),
 				layout.Fill(1),
@@ -4913,13 +4941,43 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 			} else {
 				uiLayout.main = mainRect
 			}
-			// Add bottom margin to main
-			uiLayout.main.Max.Y -= 1
+			// Add bottom margin to main, without inverting a main pane
+			// the editor already squeezed to nothing.
+			uiLayout.main.Max.Y = max(uiLayout.main.Min.Y, uiLayout.main.Max.Y-1)
 			uiLayout.editor = editorRect
 		}
 	}
 
 	return uiLayout
+}
+
+const (
+	// inlineChatReserve is the height kept for the chat above an inline
+	// editor: two rows of messages plus the chat's bottom margin.
+	inlineChatReserve = 3
+	// inlineEditorMinHeight is the height an inline editor keeps before
+	// it gives up rows to the chat reserve, so a question stays usable
+	// on a very short terminal.
+	inlineEditorMinHeight = 3
+)
+
+// fitInlineEditorHeight caps the height of an active inline editor so it
+// never claims more than the space it shares with the pane above it. An
+// editor that fits keeps its full height. One that does not has to scroll
+// anyway, so the pane keeps reserve rows while the editor still has
+// inlineEditorMinHeight; below that the editor wins, but never more than
+// avail. The textarea is sized by its own limits and passes through
+// unchanged.
+func (m *UI) fitInlineEditorHeight(editorHeight, avail, reserve int) int {
+	if m.activeInline == nil {
+		return editorHeight
+	}
+	avail = max(0, avail)
+	if editorHeight <= avail {
+		return max(0, editorHeight)
+	}
+	limit := max(avail-reserve, min(avail, inlineEditorMinHeight))
+	return max(0, min(editorHeight, limit))
 }
 
 // uiLayout defines the positioning of UI elements.
@@ -5173,7 +5231,7 @@ func (m *UI) toggleInputMode() tea.Cmd {
 	if m.yoloActive() {
 		// Third step: YOLO, or a palette-chosen sysadmin, back to code.
 		m.setYolo(false)
-		return util.ReportInfo("input mode: code")
+		return util.CmdHandler(util.InfoMsg{Type: util.InfoTypeCode, Msg: codeModeBannerMsg})
 	}
 	return m.setInputMode(uiInputModePlan)
 }
@@ -5200,6 +5258,7 @@ const (
 	planModeBannerMsg     = "Plan with Crush before generating any code."
 	yoloModeBannerMsg     = "System level commands stay blocked. The rest run unprompted."
 	sysadminModeBannerMsg = "All commands are unblocked. Use wisely."
+	codeModeBannerMsg     = "Back to coding. Tools that need permission ask first."
 )
 
 func (m *UI) setInputMode(target uiInputMode) tea.Cmd {
@@ -5260,7 +5319,7 @@ func (m *UI) applyModeSwitch(msg modeSwitchedMsg) []tea.Cmd {
 	case msg.perm == permission.PermissionModeYolo:
 		cmds = append(cmds, util.CmdHandler(util.InfoMsg{Type: util.InfoTypeYolo, Msg: yoloModeBannerMsg}))
 	default:
-		cmds = append(cmds, util.ReportInfo("input mode: code"))
+		cmds = append(cmds, util.CmdHandler(util.InfoMsg{Type: util.InfoTypeCode, Msg: codeModeBannerMsg}))
 	}
 	return cmds
 }
@@ -5654,6 +5713,7 @@ func (m *UI) previewTheme(s styles.Styles) {
 func (m *UI) refreshStyles() {
 	t := m.com.Styles
 	m.invalidateSkillItems()
+	m.sidebarFiles = sidebarFilesCache{}
 	m.header.refresh()
 	if m.layout.sidebar.Dx() > 0 {
 		m.cacheSidebarLogo(m.layout.sidebar.Dx())
@@ -5661,7 +5721,6 @@ func (m *UI) refreshStyles() {
 	m.textarea.SetStyles(t.Editor.Textarea)
 	m.completions.SetStyles(t.Completions.Normal, t.Completions.Focused, t.Completions.Match)
 	m.attachments.SetStyles(t.Attachments)
-	m.todoSpinner.Style = t.Pills.TodoSpinner
 	m.status.help.Styles = t.Help
 	m.dialog.RefreshStyles()
 	if r, ok := m.activeInline.(dialog.StyleRefresher); ok {
@@ -6351,7 +6410,7 @@ func (m *UI) editorContentWidth() int {
 	if m.state == uiChat && !m.isCompact {
 		width -= 30 // sidebar column
 	}
-	return width
+	return max(0, width)
 }
 
 // collapsedInlineEditor returns the active inline editor when it should use
@@ -6439,18 +6498,23 @@ func (m *UI) handlePlanHandoff(rc notify.RunComplete) tea.Cmd {
 	return nil
 }
 
-// resetPlanModeState drops any pending plan handoff and, when plan mode is
-// active, switches back to code mode. Used when the UI moves to a different
-// session, since plan mode is scoped to the session it was enabled in. Plan
-// mode followed from another client is kept: the agent is shared, so
-// switching it back would end planning in the client that enabled it.
+// resetPlanModeState drops any pending plan handoff and switches back to the
+// default input mode (code, or plan when options.default_mode says so). Used
+// when the UI moves to a different session, since plan mode is scoped to the
+// session it was enabled in. A mode followed from another client is kept:
+// the agent is shared, so switching it back would end planning in the
+// client that enabled it.
 func (m *UI) resetPlanModeState() tea.Cmd {
 	m.setPlanReadyPending("")
 	if _, ok := m.activeInline.(*dialog.PlanHandoffInline); ok {
 		m.activeInline = nil
 		m.textarea.Focus()
 	}
-	if m.mode != uiInputModePlan || m.modeAdopted {
+	target := uiInputModeCode
+	if cfg := m.com.Config(); cfg != nil && cfg.Options.StartsInPlanMode() {
+		target = uiInputModePlan
+	}
+	if m.mode == target || m.modeAdopted {
 		return nil
 	}
 	// The backend rejects agent switches while a run is active (409). When
@@ -6460,7 +6524,7 @@ func (m *UI) resetPlanModeState() tea.Cmd {
 	if m.isAgentBusy() {
 		return nil
 	}
-	return m.setInputMode(uiInputModeCode)
+	return m.setInputMode(target)
 }
 
 // setPlanReadyPending records (or clears, with an empty ID) the session that
@@ -6665,6 +6729,8 @@ func (m *UI) newSession() tea.Cmd {
 
 	planCmd := m.resetPlanModeState()
 	m.turnOutcome = ""
+	// A load still in flight must not bring the session back.
+	m.abandonSessionLoad()
 	m.session = nil
 	m.sidebarOffset = 0
 	m.sessionFiles = nil
@@ -6941,21 +7007,20 @@ func (m *UI) drawSessionDetails(scr uv.Screen, area uv.Rectangle) {
 	height := area.Dy() - s.CompactDetails.View.GetVerticalFrameSize()
 
 	title := s.CompactDetails.Title.Width(width).MaxHeight(2).Render(m.session.Title)
-	blocks := []string{
-		title,
-		"",
-		m.modelInfo(width),
-		"",
-	}
-
-	detailsHeader := lipgloss.JoinVertical(
-		lipgloss.Left,
-		blocks...,
-	)
-
 	version := s.CompactDetails.Version.Width(width).AlignHorizontal(lipgloss.Right).Render(version.Version)
 
+	// Spacers go first when the terminal is short, so the sections keep
+	// as many rows as possible. The sections normally leave a spare row
+	// so the panel stops short of the editor; a short terminal spends it
+	// on an item too.
+	detailsHeader := lipgloss.JoinVertical(lipgloss.Left, title, "", m.modelInfo(width), "")
 	remainingHeight := height - lipgloss.Height(detailsHeader) - lipgloss.Height(version)
+	sectionChrome := 3 // section title, spacing and the spare row
+	if remainingHeight < 3 {
+		detailsHeader = lipgloss.JoinVertical(lipgloss.Left, title, m.modelInfo(width))
+		remainingHeight = height - lipgloss.Height(detailsHeader) - lipgloss.Height(version)
+		sectionChrome = 2
+	}
 
 	const maxSectionWidth = 50
 	// Subagents take the leading column when any exist, since a running
@@ -6966,28 +7031,28 @@ func (m *UI) drawSessionDetails(scr uv.Screen, area uv.Rectangle) {
 		columns++
 	}
 	sectionWidth := max(1, min(maxSectionWidth, (width-(columns-1))/columns)) // one space between columns
-	maxItemsPerSection := max(0, remainingHeight-3)                           // Account for section title and spacing
+	maxItemsPerSection := remainingHeight - sectionChrome
 
-	lspSection := m.lspInfo(sectionWidth, maxItemsPerSection, false)
-	mcpSection := m.mcpInfo(sectionWidth, maxItemsPerSection, false)
-	skillsSection := m.skillsInfo(sectionWidth, maxItemsPerSection, false)
-	filesSection := m.filesInfo(m.com.Workspace.WorkingDir(), sectionWidth, maxItemsPerSection, false)
-	sections := lipgloss.JoinHorizontal(lipgloss.Top, filesSection, " ", lspSection, " ", mcpSection, " ", skillsSection)
-	if len(subAgents) > 0 {
-		sections = lipgloss.JoinHorizontal(lipgloss.Top, m.subAgentsInfo(subAgents, sectionWidth, maxItemsPerSection, false), " ", sections)
+	var sections string
+	if maxItemsPerSection >= 1 {
+		lspSection := m.lspInfo(sectionWidth, maxItemsPerSection, false)
+		mcpSection := m.mcpInfo(sectionWidth, maxItemsPerSection, false)
+		skillsSection := m.skillsInfo(sectionWidth, maxItemsPerSection, false)
+		filesSection := m.filesInfo(m.com.Workspace.WorkingDir(), sectionWidth, maxItemsPerSection, false)
+		sections = lipgloss.JoinHorizontal(lipgloss.Top, filesSection, " ", lspSection, " ", mcpSection, " ", skillsSection)
+		if len(subAgents) > 0 {
+			sections = lipgloss.JoinHorizontal(lipgloss.Top, m.subAgentsInfo(subAgents, sectionWidth, maxItemsPerSection, false), " ", sections)
+		}
+		sections = lipgloss.NewStyle().MaxWidth(width).MaxHeight(remainingHeight).Render(sections)
 	}
-	sections = lipgloss.NewStyle().MaxWidth(width).MaxHeight(max(0, remainingHeight)).Render(sections)
+	body := []string{detailsHeader, version}
+	if sections != "" {
+		body = []string{detailsHeader, sections, version}
+	}
 	uv.NewStyledString(
 		s.CompactDetails.View.
 			Width(area.Dx()).
-			Render(
-				lipgloss.JoinVertical(
-					lipgloss.Left,
-					detailsHeader,
-					sections,
-					version,
-				),
-			),
+			Render(lipgloss.JoinVertical(lipgloss.Left, body...)),
 	).Draw(scr, area)
 }
 

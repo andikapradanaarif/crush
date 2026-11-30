@@ -41,48 +41,50 @@ func NewDiagnosticsTool(lspManager *lsp.Manager) fantasy.AgentTool {
 
 // openInLSPs ensures LSP servers are running and aware of the file, but does
 // not notify changes or wait for fresh diagnostics. Use this for read-only
-// operations like view where the file content hasn't changed.
+// operations like view where the file content hasn't changed. It returns the
+// clients that opened the file in this call; clients that already had it
+// open were sent nothing and will not publish new diagnostics for it.
 func openInLSPs(
 	ctx context.Context,
 	manager *lsp.Manager,
 	filepath string,
-) {
+) []*lsp.Client {
 	if filepath == "" || manager == nil {
-		return
+		return nil
 	}
 
 	manager.Start(ctx, filepath)
 
+	var opened []*lsp.Client
 	for client := range manager.Clients().Seq() {
 		if !client.HandlesFile(filepath) {
 			continue
 		}
-		_ = client.OpenFileOnDemand(ctx, filepath)
+		if ok, err := client.EnsureFileOpen(ctx, filepath); err == nil && ok {
+			opened = append(opened, client)
+		}
 	}
+	return opened
 }
 
-// waitForLSPDiagnostics waits briefly for diagnostics publication after a file
-// has been opened. Intended for read-only situations where viewing up-to-date
-// files matters but latency should remain low (i.e. when using the view tool).
-// It reports whether every handling client settled before its deadline —
-// false means a snapshot read now may be stale.
+// waitForLSPDiagnostics waits briefly for diagnostics publication from
+// clients that just opened a file. Intended for read-only situations where
+// viewing up-to-date files matters but latency should remain low (i.e. when
+// using the view tool). It reports whether every client settled before its
+// deadline — false means a snapshot read now may be stale.
 func waitForLSPDiagnostics(
 	ctx context.Context,
-	manager *lsp.Manager,
-	filepath string,
+	clients []*lsp.Client,
 	timeout time.Duration,
 ) bool {
-	if filepath == "" || manager == nil || timeout <= 0 {
+	if timeout <= 0 {
 		return true
 	}
 
 	var wg sync.WaitGroup
 	var settled atomic.Bool
 	settled.Store(true)
-	for client := range manager.Clients().Seq() {
-		if !client.HandlesFile(filepath) {
-			continue
-		}
+	for _, client := range clients {
 		wg.Go(func() {
 			if !client.WaitForDiagnostics(ctx, timeout) {
 				settled.Store(false)
@@ -416,6 +418,6 @@ func AnyClientHandles(manager *lsp.Manager, filepath string) bool {
 // the baseline settled: false means a snapshot taken now may be stale or
 // empty, so a delta computed against it is untrustworthy.
 func PrepareDiagnosticsBaseline(ctx context.Context, manager *lsp.Manager, filepath string, timeout time.Duration) bool {
-	openInLSPs(ctx, manager, filepath)
-	return waitForLSPDiagnostics(ctx, manager, filepath, timeout)
+	opened := openInLSPs(ctx, manager, filepath)
+	return waitForLSPDiagnostics(ctx, opened, timeout)
 }

@@ -933,13 +933,9 @@ func TestRunPinsSessionModelOverride(t *testing.T) {
 	require.NoError(t, err)
 
 	// Pin the override the way SetSessionModelOverride leaves it in the
-	// in-memory map after a successful build: Model non-nil marks the
-	// pin positive.
-	c.modelOverrides.Set(sess.ID, Model{
-		CatwalkCfg: catwalk.Model{DefaultMaxTokens: 2000},
-		ModelCfg:   config.SelectedModel{Provider: "testp", Model: "override-model"},
-		Model:      &finishStreamModel{text: "override"},
-	})
+	// in-memory map after a successful build: the selection resolves
+	// through the shared build at dispatch.
+	c.modelOverrides.Set(sess.ID, config.SelectedModel{Provider: "testp", Model: "override-model"})
 
 	_, err = c.Run(t.Context(), sess.ID, "hello")
 	require.NoError(t, err)

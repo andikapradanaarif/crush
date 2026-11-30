@@ -6,6 +6,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 )
 
 type Querier interface {
@@ -87,6 +88,7 @@ type Querier interface {
 	// whole position, so a turn-grain one written later must not displace
 	// it. Untagged checkpoints rank coarsest, matching granularityRank.
 	GetLatestCheckpointEntry(ctx context.Context, sessionID string) (GetLatestCheckpointEntryRow, error)
+	GetLatestFileVersionByPath(ctx context.Context, path string) (int64, error)
 	// Per-tool call count plus the number of distinct sessions that used
 	// it: the per-session split the GROUP BY aggregate loses. Counts
 	// attempted calls (tool-not-found results included), so flag-off
@@ -203,11 +205,13 @@ type Querier interface {
 	// Every commit SHA this project's harness runs produced -- the
 	// exact-match exclusion set for external commit evidence (#359).
 	ListCrushCommitSHAs(ctx context.Context, projectKey string) ([]string, error)
+	// Returns the IDs of every session below the given one (sub-agent and
+	// title sessions, and their own children), excluding the session itself.
+	ListDescendantSessionIDs(ctx context.Context, parentSessionID sql.NullString) ([]string, error)
 	ListFailurePartitionKeys(ctx context.Context) ([]string, error)
 	// Failure rows in one partition -- the remote-lifecycle re-claim
 	// (#266) moves them off a stale key onto the current one.
 	ListFailuresByKey(ctx context.Context, projectKey string) ([]ListFailuresByKeyRow, error)
-	ListFilesByPath(ctx context.Context, path string) ([]File, error)
 	ListFilesBySession(ctx context.Context, sessionID string) ([]File, error)
 	// Project-wide file heat: files prior sessions in this workspace
 	// touched, ranked by persistence (how many sessions read the file)

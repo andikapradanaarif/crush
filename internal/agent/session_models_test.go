@@ -44,7 +44,7 @@ func newSessionModelTestEnv(t *testing.T) *sessionModelTestEnv {
 		coord: &coordinator{
 			cfg:            cfg,
 			sessions:       sessions,
-			modelOverrides: csync.NewMap[string, Model](),
+			modelOverrides: csync.NewMap[string, config.SelectedModel](),
 		},
 		sessions: sessions,
 	}
@@ -64,7 +64,7 @@ func TestSessionModels_OverrideResolutionOrder(t *testing.T) {
 
 	sharedLarge := Model{ModelCfg: config.SelectedModel{Provider: "shared", Model: "shared-large"}}
 	sharedSmall := Model{ModelCfg: config.SelectedModel{Provider: "shared", Model: "shared-small"}}
-	resolve := env.coord.sessionModels(func() ModelSet {
+	resolve := env.coord.resolveSessionModels(func() ModelSet {
 		return ModelSet{Large: sharedLarge, Small: sharedSmall}
 	}, false)
 
@@ -112,7 +112,7 @@ func TestSessionModelOverride_RehydratesFromSessionRow(t *testing.T) {
 	// modelOverrides is empty — the restart stand-in — so resolution
 	// must reach the session row and build the persisted selection.
 	sharedLarge := Model{ModelCfg: config.SelectedModel{Provider: "shared", Model: "shared-large"}}
-	resolve := env.coord.sessionModels(func() ModelSet {
+	resolve := env.coord.resolveSessionModels(func() ModelSet {
 		return ModelSet{Large: sharedLarge, Small: sharedLarge}
 	}, false)
 	got := resolve(sess.ID)

@@ -34,7 +34,7 @@ func TestAgentToolLazyBuildWithMissingProvider(t *testing.T) {
 
 	// The whole tool list for the coder agent must still build.
 	agentCfg := coord.cfg.Config().Agents[config.AgentCoder]
-	built, err := coord.buildTools(context.Background(), agentCfg, false, func() Model { return Model{} })
+	built, err := coord.buildTools(context.Background(), agentCfg, false)
 	require.NoError(t, err)
 	var names []string
 	for _, bt := range built {
@@ -71,7 +71,7 @@ func TestBuildModelNamesNonLargeSlot(t *testing.T) {
 	coord := newSummaryTestCoordinator(t, crushJSON)
 
 	taskCfg := coord.cfg.Config().Agents[config.AgentTask]
-	_, err := coord.buildModel(context.Background(), taskCfg.Model, true)
+	_, err := coord.slotModel(taskCfg.Model, true)
 	require.ErrorIs(t, err, errModelProviderNotConfigured)
 	require.Contains(t, err.Error(), `"ghost"`)
 	require.Contains(t, err.Error(), `task`)

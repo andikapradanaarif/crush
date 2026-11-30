@@ -2,6 +2,10 @@ package agent
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 
@@ -15,127 +19,389 @@ type ModelSet struct {
 	Large, Small Model
 }
 
-// coordinatorModels is every model the coordinator's agents share. On Copilot,
-// subagents get their own large model so it bills them as agent-initiated;
-// elsewhere subLarge is large. The small model is always built that way.
-type coordinatorModels struct {
-	large, subLarge, small Model
-}
-
-// rebuildModels rebuilds every shared model from the live config and
-// publishes them together. Rebuilds are serialized, so one that read an older
-// config can never publish over one that read a newer credential.
-func (c *coordinator) rebuildModels(ctx context.Context) error {
-	c.rebuildMu.Lock()
-	defer c.rebuildMu.Unlock()
-
-	large, err := c.buildModel(ctx, config.SelectedModelTypeLarge, false)
-	if err != nil {
-		return err
-	}
-	subLarge := large
-	if large.ModelCfg.Provider == string(catwalk.InferenceProviderCopilot) {
-		subLarge, err = c.buildModel(ctx, config.SelectedModelTypeLarge, true)
-		if err != nil {
-			return err
-		}
-	}
-	small, err := c.buildModel(ctx, config.SelectedModelTypeSmall, true)
-	if err != nil {
-		return err
-	}
-	c.models.Set(coordinatorModels{large: large, subLarge: subLarge, small: small})
-
-	// Override models rebuild lazily on their next use.
+// rebuildModels makes every build rebuild on its next use, for callers that
+// changed a credential in place. It then builds the configured models so a
+// broken selection is reported here.
+func (c *coordinator) rebuildModels(context.Context) error {
 	c.modelsGen.Add(1)
-	return nil
+	if _, err := c.slotModel(config.SelectedModelTypeLarge, false); err != nil {
+		return err
+	}
+	_, err := c.slotModel(config.SelectedModelTypeSmall, true)
+	return err
 }
 
-// overrideModelKey identifies a per-dispatch override selection.
-type overrideModelKey struct {
-	provider string
-	model    string
-	think    bool
-	effort   string
+// buildKey is what a provider client is built from. A selection's other
+// settings shape requests, not the client, so they ride on the Model.
+type buildKey struct {
+	provider, model string
+	// thinking adds Anthropic's interleaved-thinking header to the client.
+	thinking bool
+	// subAgent marks requests agent-initiated, which Copilot bills apart.
+	subAgent bool
 }
 
-// overrideModel is the shared build of one override selection. It is built
-// as a subagent model, so Copilot bills it as agent-initiated.
-type overrideModel struct {
-	sel config.SelectedModel
+func (c *coordinator) buildKeyFor(sel config.SelectedModel, subAgent bool) buildKey {
+	return buildKey{
+		provider: sel.Provider,
+		model:    sel.Model,
+		thinking: c.isAnthropicThinking(sel),
+		subAgent: subAgent && sel.Provider == string(catwalk.InferenceProviderCopilot),
+	}
+}
+
+// sharedBuild is one provider client every user of its key shares. It
+// rebuilds lazily once the config is replaced or rebuildModels runs.
+type sharedBuild struct {
+	c        *coordinator
+	sel      config.SelectedModel
+	subAgent bool
 
 	mu    sync.Mutex
 	model Model
-	gen   uint64 // c.modelsGen the build was made under.
+	cfg   *config.Config // The config the build was made from.
+	gen   uint64         // c.modelsGen the build was made under.
 }
 
-// current returns the build, rebuilding it first if the shared models were
-// rebuilt since. A failed rebuild keeps the old build rather than moving a
-// running subagent onto the session default.
-func (o *overrideModel) current(ctx context.Context, c *coordinator) Model {
-	model, _ := o.refresh(ctx, c)
-	return model
-}
-
-func (o *overrideModel) refresh(ctx context.Context, c *coordinator) (Model, error) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	gen := c.modelsGen.Load()
-	if o.gen == gen {
-		return o.model, nil
+// refresh returns the build, rebuilding it first if it is stale. A failed
+// rebuild keeps the old build rather than switching models.
+func (b *sharedBuild) refresh() (Model, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	// Read before building: a change mid-build leaves the build stale.
+	cfg, gen := b.c.cfg.Config(), b.c.modelsGen.Load()
+	if b.model.Model != nil && b.cfg == cfg && b.gen == gen {
+		return b.model, nil
 	}
-	model, err := c.buildModelFromSelection(ctx, o.sel, true)
+	model, err := b.c.buildModelFromSelection(context.Background(), b.sel, b.subAgent)
 	if err != nil {
-		if o.model.Model != nil {
-			slog.Warn("Failed to refresh an overridden subagent model",
-				"model", o.sel.Model, "provider", o.sel.Provider, "error", err)
+		if b.model.Model != nil {
+			slog.Warn("Failed to refresh a model; keeping the previous build",
+				"model", b.sel.Model, "provider", b.sel.Provider, "error", err)
 		}
-		return o.model, err
+		return b.model, err
 	}
-	o.model, o.gen = model, gen
-	return o.model, nil
+	model.build = b
+	b.model, b.cfg, b.gen = model, cfg, gen
+	return b.model, nil
 }
 
-// overrideModel returns the shared, built model for a selection. A selection
-// that fails its first build is not cached, so a later dispatch tries afresh.
-func (c *coordinator) overrideModel(ctx context.Context, sel config.SelectedModel) (*overrideModel, error) {
-	key := overrideModelKey{provider: sel.Provider, model: sel.Model, think: sel.Think, effort: sel.ReasoningEffort}
-	c.overrideModelsMu.Lock()
-	if c.overrideModels == nil {
-		c.overrideModels = make(map[overrideModelKey]*overrideModel)
+// latest returns the newest build of the model a turn started with, so a
+// retry gets a refreshed credential but never a different model.
+func (m Model) latest() fantasy.LanguageModel {
+	if m.build == nil {
+		return m.Model
 	}
-	entry, ok := c.overrideModels[key]
-	if !ok {
-		entry = &overrideModel{sel: sel, gen: ^uint64(0)}
-		c.overrideModels[key] = entry
-	}
-	c.overrideModelsMu.Unlock()
+	current, _ := m.build.refresh()
+	return current.Model
+}
 
-	if model, err := entry.refresh(ctx, c); model.Model == nil {
-		c.overrideModelsMu.Lock()
-		if c.overrideModels[key] == entry {
-			delete(c.overrideModels, key)
-		}
-		c.overrideModelsMu.Unlock()
-		return nil, err
+// selectionModel serves a selection from its shared build. A selection that
+// fails its first build is not cached, so a later call tries afresh.
+func (c *coordinator) selectionModel(sel config.SelectedModel, subAgent bool) (Model, error) {
+	key := c.buildKeyFor(sel, subAgent)
+	c.buildsMu.Lock()
+	if c.builds == nil {
+		c.builds = make(map[buildKey]*sharedBuild)
 	}
-	return entry, nil
+	entry, ok := c.builds[key]
+	if !ok {
+		entry = &sharedBuild{c: c, sel: sel, subAgent: subAgent}
+		c.builds[key] = entry
+	}
+	c.buildsMu.Unlock()
+
+	model, err := entry.refresh()
+	if model.Model == nil {
+		c.buildsMu.Lock()
+		if c.builds[key] == entry {
+			delete(c.builds, key)
+		}
+		c.buildsMu.Unlock()
+		return Model{}, err
+	}
+	model.ModelCfg = sel
+	return model, nil
+}
+
+// slotModel serves the model configured for a slot.
+func (c *coordinator) slotModel(slot config.SelectedModelType, subAgent bool) (Model, error) {
+	sel, ok := c.cfg.Config().Models[slot]
+	if !ok {
+		return Model{}, fmt.Errorf("%s %w", slot, errModelNotSelected)
+	}
+	return c.selectionModel(sel, subAgent)
+}
+
+// modelSet serves the configured models; one that fails to build is zero.
+func (c *coordinator) modelSet(subAgent bool) ModelSet {
+	large, _ := c.slotModel(config.SelectedModelTypeLarge, subAgent)
+	small, _ := c.slotModel(config.SelectedModelTypeSmall, true)
+	return ModelSet{Large: large, Small: small}
+}
+
+func (c *coordinator) mainModels() ModelSet { return c.modelSet(false) }
+
+func (c *coordinator) subAgentModels() ModelSet { return c.modelSet(true) }
+
+// smallOnlyModels serves agents that use the small model for everything.
+func (c *coordinator) smallOnlyModels() ModelSet {
+	small := c.modelSet(true).Small
+	return ModelSet{Large: small, Small: small}
+}
+
+// sessionSelection returns what a session runs on, in priority order: its
+// persisted override pin, else its in-memory pin, else the model of its last
+// reply while that is still offered, else the default. sticky is false only
+// for the default, which a session follows until its first turn.
+func (c *coordinator) sessionSelection(ctx context.Context, sessionID string) (sel config.SelectedModel, sticky bool, err error) {
+	// A persisted override is the strongest pin: explicit user intent that
+	// survives restarts.
+	if override, ok := c.sessionModelOverride(sessionID); ok {
+		return override, true, nil
+	}
+
+	c.sessionModelsMu.Lock()
+	pin, pinned := c.sessionModels[sessionID]
+	c.sessionModelsMu.Unlock()
+	if pinned {
+		return pin, true, nil
+	}
+
+	cfg := c.cfg.Config()
+	def, configured := cfg.Models[config.SelectedModelTypeLarge]
+	if !configured {
+		return config.SelectedModel{}, false, fmt.Errorf("%s %w", config.SelectedModelTypeLarge, errModelNotSelected)
+	}
+	last, err := c.lastReplyModel(ctx, sessionID)
+	if err != nil {
+		return config.SelectedModel{}, false, err
+	}
+	switch {
+	case last.Model == "":
+		return def, false, nil
+	case last.Provider == def.Provider && last.Model == def.Model:
+		return def, true, nil
+	case !cfg.IsModelAvailable(last.Provider, last.Model):
+		slog.Debug("Not resuming a session on a model no longer offered", "provider", last.Provider, "model", last.Model)
+		return def, false, nil
+	}
+	return last, true, nil
+}
+
+// lastReplyModel returns the model of a session's last reply, zero if none.
+func (c *coordinator) lastReplyModel(ctx context.Context, sessionID string) (config.SelectedModel, error) {
+	if c.messages == nil {
+		return config.SelectedModel{}, nil
+	}
+	msg, err := c.messages.GetLastAssistantMessage(ctx, sessionID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return config.SelectedModel{}, nil
+	}
+	if err != nil {
+		return config.SelectedModel{}, fmt.Errorf("failed to read the session's last reply: %w", err)
+	}
+	if msg.Provider == "" || msg.Model == "" {
+		return config.SelectedModel{}, nil
+	}
+	return config.SelectedModel{Provider: msg.Provider, Model: msg.Model}, nil
+}
+
+// sessionModel serves a session's model. pin keeps the default for a session
+// that has none yet, so a later pick elsewhere can't move it.
+func (c *coordinator) sessionModel(ctx context.Context, sessionID string, pin bool) (Model, error) {
+	sel, sticky, err := c.sessionSelection(ctx, sessionID)
+	if err != nil {
+		return Model{}, err
+	}
+	model, err := c.selectionModel(sel, false)
+	if err != nil {
+		return Model{}, err
+	}
+	if sticky || pin {
+		c.sessionModelsMu.Lock()
+		if _, ok := c.sessionModels[sessionID]; !ok {
+			c.setSessionModelLocked(sessionID, sel)
+		}
+		c.sessionModelsMu.Unlock()
+	}
+	return model, nil
+}
+
+// modelForSession serves the model a session's turn runs on, pinning it.
+func (c *coordinator) modelForSession(ctx context.Context, sessionID string) (Model, error) {
+	return c.sessionModel(ctx, sessionID, true)
+}
+
+// SessionModel implements Coordinator. A session that has never replied
+// follows the default until its first turn.
+func (c *coordinator) SessionModel(ctx context.Context, sessionID string) (Model, error) {
+	return c.sessionModel(ctx, sessionID, false)
+}
+
+// SetSessionModel implements Coordinator. The selection must build.
+func (c *coordinator) SetSessionModel(_ context.Context, sessionID string, sel config.SelectedModel) error {
+	if _, err := c.selectionModel(sel, false); err != nil {
+		return err
+	}
+	c.sessionModelsMu.Lock()
+	c.setSessionModelLocked(sessionID, sel)
+	c.sessionModelsMu.Unlock()
+	return nil
+}
+
+func (c *coordinator) setSessionModelLocked(sessionID string, sel config.SelectedModel) {
+	if c.sessionModels == nil {
+		c.sessionModels = make(map[string]config.SelectedModel)
+	}
+	c.sessionModels[sessionID] = sel
+}
+
+// SetSessionModelOverride pins the session's large model slot to the given
+// selection, consulting the shared build so the pin serves the same client
+// every other user of the selection shares. The pin applies from the next
+// run — an in-flight run keeps the model it started with. Unlike
+// SetSessionModel's ephemeral pin, the override is persisted in the session
+// row by the backend and rehydrated after a restart.
+func (c *coordinator) SetSessionModelOverride(ctx context.Context, sessionID string, model config.SelectedModel) error {
+	if c.modelOverrides == nil {
+		return errors.New("session model overrides unavailable")
+	}
+	if _, err := c.selectionModel(model, false); err != nil {
+		return err
+	}
+	c.modelOverrideMu.Lock()
+	if c.modelOverrideGen == nil {
+		c.modelOverrideGen = make(map[string]uint64)
+	}
+	c.modelOverrides.Set(sessionID, model)
+	c.modelOverrideGen[sessionID]++
+	c.modelOverrideMu.Unlock()
+	// The in-memory pin must not shadow the override's selection: the
+	// override wins resolution either way, but clearing it later must fall
+	// back to stickiness, not to a stale pin of the override itself.
+	c.sessionModelsMu.Lock()
+	delete(c.sessionModels, sessionID)
+	c.sessionModelsMu.Unlock()
+	return nil
+}
+
+// ClearSessionModelOverride removes a session's pinned override so its
+// resolution falls back to stickiness and the shared selection again.
+func (c *coordinator) ClearSessionModelOverride(sessionID string) {
+	if c.modelOverrides == nil {
+		return
+	}
+	c.modelOverrideMu.Lock()
+	if c.modelOverrideGen == nil {
+		c.modelOverrideGen = make(map[string]uint64)
+	}
+	c.modelOverrides.Del(sessionID)
+	c.modelOverrideGen[sessionID]++
+	c.modelOverrideMu.Unlock()
+	// Drop the in-memory pin as well: it may hold the override's selection
+	// from a previous run's pinning, which would keep the session on the
+	// cleared override until restart.
+	c.sessionModelsMu.Lock()
+	delete(c.sessionModels, sessionID)
+	c.sessionModelsMu.Unlock()
+}
+
+// sessionModelOverride resolves a session's pinned large model selection,
+// rehydrating the in-memory map from the persisted session row on a miss — a
+// restarted process finds overrides set before it died without a startup
+// scan. A hit with an empty selection is the cached "no override" verdict;
+// ok reports whether an override actually applies.
+func (c *coordinator) sessionModelOverride(sessionID string) (config.SelectedModel, bool) {
+	// A nil map means this coordinator carries no override support
+	// (test fixtures and partial constructions) — every session
+	// resolves the shared selection.
+	if c.modelOverrides == nil {
+		return config.SelectedModel{}, false
+	}
+	override, ok := c.modelOverrides.Get(sessionID)
+	if ok {
+		return override, override.Model != ""
+	}
+	// Capture the generation before the store read: a Set/Clear
+	// landing between the read and the publish below bumps it, and
+	// the recheck discards our now-stale row.
+	c.modelOverrideMu.Lock()
+	gen := c.modelOverrideGen[sessionID]
+	c.modelOverrideMu.Unlock()
+	sess, err := c.sessions.Get(context.Background(), sessionID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			// Session is gone — tombstone it like the permission
+			// path does instead of re-reading the row on every
+			// resolution.
+			c.modelOverrideMu.Lock()
+			if _, ok := c.modelOverrides.Get(sessionID); !ok {
+				c.modelOverrides.Set(sessionID, config.SelectedModel{})
+			}
+			c.modelOverrideMu.Unlock()
+			return config.SelectedModel{}, false
+		}
+		// Transient failure — retry next time rather than pin the
+		// shared selection until restart.
+		return config.SelectedModel{}, false
+	}
+	// Resolve the verdict off the mutex: store reads and model builds
+	// are too slow to hold it across. The publish section below
+	// rechecks under modelOverrideMu so a SetSessionModelOverride pin
+	// that landed during the read is never clobbered.
+	verdict := config.SelectedModel{}
+	if len(sess.ModelOverride) > 0 {
+		var sel config.SelectedModel
+		if err := json.Unmarshal(sess.ModelOverride, &sel); err != nil {
+			slog.Error("Failed to unmarshal persisted session model override",
+				"session_id", sessionID, "error", err)
+		} else if _, err := c.selectionModel(sel, false); err != nil {
+			slog.Error("Failed to build persisted session model override",
+				"session_id", sessionID,
+				"provider", sel.Provider,
+				"model", sel.Model,
+				"error", err)
+		} else {
+			verdict = sel
+		}
+	}
+	c.modelOverrideMu.Lock()
+	defer c.modelOverrideMu.Unlock()
+	if override, ok := c.modelOverrides.Get(sessionID); ok {
+		// A writer landed while we were reading — keep its entry.
+		return override, override.Model != ""
+	}
+	if c.modelOverrideGen[sessionID] != gen {
+		// A Set/Clear interleaved with the store read — the verdict
+		// may describe the row before it. The map holds the final
+		// writer's state and it's empty, so the writer was a Clear:
+		// seed the no-override marker (the row is NULL).
+		c.modelOverrides.Set(sessionID, config.SelectedModel{})
+		return config.SelectedModel{}, false
+	}
+	c.modelOverrides.Set(sessionID, verdict)
+	return verdict, verdict.Model != ""
 }
 
 // advisorModelFn resolves the edge advisor's model per call (#440).
 // options.edge_advisor off returns nil — the advisor never fires on
 // its own. A configured edge_advisor_model key serves the shared
-// override build (the stronger-than-solver default hypothesis); the
+// selection build (the stronger-than-solver default hypothesis); the
 // session's large slot is the fallback for unset or unknown keys. A
 // named build failure skips advice rather than silently switching the
 // arm to the solver model. The resolver's ctx bounds a fire-time
 // provider build — the caller passes the advisor's timeout context.
-func (c *coordinator) advisorModelFn(sessionModels func(string) ModelSet, opts *config.Options) func(context.Context, string) Model {
+func (c *coordinator) advisorModelFn(opts *config.Options) func(context.Context, string) Model {
 	if opts == nil || !opts.EdgeAdvisorEnabled() {
 		return nil
 	}
-	largeSlot := func(_ context.Context, sessionID string) Model {
-		return sessionModels(sessionID).Large
+	largeSlot := func(ctx context.Context, sessionID string) Model {
+		model, err := c.sessionModel(ctx, sessionID, false)
+		if err != nil {
+			return Model{}
+		}
+		return model
 	}
 	key := config.SelectedModelType(opts.EdgeAdvisorModel)
 	if key == "" {
@@ -149,42 +415,17 @@ func (c *coordinator) advisorModelFn(sessionModels func(string) ModelSet, opts *
 	// Warm the shared build now so the first edge fire never stalls a
 	// run boundary on a provider build. A failed warm is not cached —
 	// the closure below retries at fire time under the caller's ctx.
-	if _, err := c.overrideModel(context.Background(), sel); err != nil {
+	// The advisor build is agent-initiated, so it shares the subagent
+	// build Copilot bills apart.
+	if _, err := c.selectionModel(sel, true); err != nil {
 		slog.Warn("Edge advisor model pre-build failed; build retries at fire time", "key", key, "error", err)
 	}
 	return func(ctx context.Context, _ string) Model {
-		om, err := c.overrideModel(ctx, sel)
+		model, err := c.selectionModel(sel, true)
 		if err != nil {
 			slog.Warn("Edge advisor model build failed; advice skipped", "key", key, "error", err)
 			return Model{}
 		}
-		return om.current(ctx, c)
+		return model
 	}
-}
-
-func (c *coordinator) mainModels() ModelSet {
-	m := c.models.Get()
-	return ModelSet{Large: m.large, Small: m.small}
-}
-
-func (c *coordinator) subAgentModels() ModelSet {
-	m := c.models.Get()
-	return ModelSet{Large: m.subLarge, Small: m.small}
-}
-
-// smallOnlyModels serves agents that use the small model for everything.
-func (c *coordinator) smallOnlyModels() ModelSet {
-	m := c.models.Get()
-	return ModelSet{Large: m.small, Small: m.small}
-}
-
-// currentBuildOf returns the latest build of the model a turn started with, so
-// a retry gets a refreshed credential but a model switch waits for the next
-// turn.
-func (a *sessionAgent) currentBuildOf(sessionID string, started Model) fantasy.LanguageModel {
-	m := a.models(sessionID).Large
-	if m.ModelCfg.Provider != started.ModelCfg.Provider || m.ModelCfg.Model != started.ModelCfg.Model {
-		return started.Model
-	}
-	return m.Model
 }
