@@ -124,13 +124,19 @@ func (c *coordinator) selectionModel(sel config.SelectedModel, subAgent bool) (M
 	return model, nil
 }
 
-// slotModel serves the model configured for a slot.
+// slotModel serves the model configured for a slot. Build failures
+// name the slot — a bad selection otherwise surfaces with no hint of
+// which slot pointed at it.
 func (c *coordinator) slotModel(slot config.SelectedModelType, subAgent bool) (Model, error) {
 	sel, ok := c.cfg.Config().Models[slot]
 	if !ok {
 		return Model{}, fmt.Errorf("%s %w", slot, errModelNotSelected)
 	}
-	return c.selectionModel(sel, subAgent)
+	model, err := c.selectionModel(sel, subAgent)
+	if err != nil {
+		return Model{}, fmt.Errorf("model %q: %w", slot, err)
+	}
+	return model, nil
 }
 
 // modelSet serves the configured models; one that fails to build is zero.

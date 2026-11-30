@@ -3,6 +3,7 @@ package agent
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/charmbracelet/crush/internal/agent/prompt"
@@ -17,23 +18,28 @@ func TestCoderPromptRespectsDisabledEditTools(t *testing.T) {
 
 	env := testEnv(t)
 
-	crushJSON := `{
-  "options": {"disable_default_providers": true, "disable_provider_auto_update": true},
+	// Each case loads a fresh config: SetupAgents materializes the
+	// defaults into c.Agents on first run, so mutating options and
+	// re-running it on the same config overlays the stale materialized
+	// tools over the recomputed ones. Disabled tools therefore go
+	// through crush.json, as a user edit would.
+	buildPrompt := func(t *testing.T, options string) string {
+		t.Helper()
+		if options != "" {
+			options += ", "
+		}
+		crushJSON := `{
+  "options": {` + options + `"disable_default_providers": true, "disable_provider_auto_update": true},
   "providers": {"mock": {"id": "mock", "name": "Mock", "type": "openai",
     "base_url": "http://127.0.0.1:9/v1", "api_key": "test-key",
     "models": [{"id": "mock-model", "name": "Mock", "context_window": 8192, "default_max_tokens": 128}]}},
   "models": {"large": {"provider": "mock", "model": "mock-model"},
              "small": {"provider": "mock", "model": "mock-model"}}
 }`
-	require.NoError(t, os.WriteFile(filepath.Join(env.workingDir, "crush.json"), []byte(crushJSON), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(env.workingDir, "crush.json"), []byte(crushJSON), 0o644))
 
-	cfg, err := config.Init(t.Context(), env.workingDir, "", false)
-	require.NoError(t, err)
-
-	buildPrompt := func(t *testing.T, disabled []string) string {
-		t.Helper()
-		cfg.Config().Options.DisabledTools = disabled
-		cfg.SetupAgents()
+		cfg, err := config.Init(t.Context(), env.workingDir, "", false)
+		require.NoError(t, err)
 
 		c := &coordinator{cfg: cfg, interactive: true}
 		coderCfg := cfg.Config().Agents[config.AgentCoder]
@@ -47,8 +53,19 @@ func TestCoderPromptRespectsDisabledEditTools(t *testing.T) {
 		return systemPrompt.Text
 	}
 
+	disabled := func(tools ...string) string {
+		if len(tools) == 0 {
+			return ""
+		}
+		quoted := make([]string, len(tools))
+		for i, tool := range tools {
+			quoted[i] = `"` + tool + `"`
+		}
+		return `"disabled_tools": [` + strings.Join(quoted, ", ") + `]`
+	}
+
 	// Default: all edit tools are listed.
-	defaultPrompt := buildPrompt(t, nil)
+	defaultPrompt := buildPrompt(t, "")
 	require.Contains(t, defaultPrompt, "**Available edit tools:**")
 	require.Contains(t, defaultPrompt, "- `edit` - Single find/replace in a file (exact text matching)")
 	require.Contains(t, defaultPrompt, "- `multiedit` - Multiple find/replace operations in one file")
@@ -61,7 +78,7 @@ func TestCoderPromptRespectsDisabledEditTools(t *testing.T) {
 
 	// Disabling edit and multiedit removes them from the prompt while keeping
 	// the remaining edit tools.
-	noEditOrMulti := buildPrompt(t, []string{"edit", "multiedit"})
+	noEditOrMulti := buildPrompt(t, disabled("edit", "multiedit"))
 	require.Contains(t, noEditOrMulti, "**Available edit tools:**")
 	require.NotContains(t, noEditOrMulti, "- `edit` -")
 	require.NotContains(t, noEditOrMulti, "- `multiedit` -")
@@ -73,7 +90,7 @@ func TestCoderPromptRespectsDisabledEditTools(t *testing.T) {
 	require.NotContains(t, noEditOrMulti, "<whitespace_and_exact_matching>")
 
 	// Disabling only edit keeps multiedit references.
-	onlyMulti := buildPrompt(t, []string{"edit"})
+	onlyMulti := buildPrompt(t, disabled("edit"))
 	require.NotContains(t, onlyMulti, "- `edit` -")
 	require.Contains(t, onlyMulti, "- `multiedit` - Multiple find/replace operations in one file")
 	require.Contains(t, onlyMulti, "Use 'multiedit' instead.")
@@ -81,14 +98,13 @@ func TestCoderPromptRespectsDisabledEditTools(t *testing.T) {
 	require.Contains(t, onlyMulti, "<whitespace_and_exact_matching>")
 
 	// Disabling all edit tools omits the available edit tools header.
-	noEditTools := buildPrompt(t, []string{"edit", "multiedit", "write", "lsp_replace_symbol", "lsp_rename"})
+	noEditTools := buildPrompt(t, disabled("edit", "multiedit", "write", "lsp_replace_symbol", "lsp_rename"))
 	require.NotContains(t, noEditTools, "**Available edit tools:**")
 	require.NotContains(t, noEditTools, "- `write` -")
 
 	// With LSP off, the LSP tools are never attached, so the prompt must not
 	// advertise them.
-	cfg.Config().Options.AutoLSP = new(false)
-	noLSP := buildPrompt(t, nil)
+	noLSP := buildPrompt(t, `"auto_lsp": false`)
 	require.NotContains(t, noLSP, "- `lsp_replace_symbol` -")
 	require.NotContains(t, noLSP, "**Prefer LSP tools when available:**")
 	require.Contains(t, noLSP, "- `edit` - Single find/replace in a file (exact text matching)")

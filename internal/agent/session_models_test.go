@@ -127,5 +127,6 @@ func TestSessionModelOverride_RehydratesFromSessionRow(t *testing.T) {
 	require.Equal(t, "shared-large", got.Large.ModelCfg.Model)
 	marker, ok := env.coord.modelOverrides.Get(sess2.ID)
 	require.True(t, ok, "the no-override verdict should be cached")
-	require.Nil(t, marker.Model)
+	require.Empty(t, marker.Model, "the negative marker is the zero selection")
+	require.Equal(t, config.SelectedModel{}, marker)
 }

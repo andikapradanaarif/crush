@@ -76,10 +76,11 @@ type Commands struct {
 
 	customCommands []commands.CustomCommand
 	mcpPrompts     []commands.MCPPrompt
-	// sessionModel is the active session's persisted model override —
-	// nil when the session follows the shared selection (or there is
-	// no session). Session-scoped commands gate on the effective
-	// model it resolves to, not the configured slot.
+	// sessionModel is the active session's resolved effective model —
+	// nil when there is no session. Session-scoped commands gate on
+	// it rather than the configured slot, so a session sticky to a
+	// reasoning model offers reasoning effort even under a
+	// non-reasoning default.
 	sessionModel *config.SelectedModel
 
 	dockerMCPAvailable     *bool
@@ -90,7 +91,7 @@ var _ Dialog = (*Commands)(nil)
 
 // NewCommands creates a new commands dialog. transparent is whether the
 // background color is currently off on screen. sessionModel is the
-// active session's model override, nil when none is pinned.
+// session's resolved effective model selection, nil without a session.
 func NewCommands(com *common.Common, sessionID string, hasSession, hasTodos, hasQueue, transparent bool, customCommands []commands.CustomCommand, mcpPrompts []commands.MCPPrompt, sessionModel *config.SelectedModel) (*Commands, error) {
 	c := &Commands{
 		com:            com,

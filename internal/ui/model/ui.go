@@ -2890,19 +2890,15 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 			// model override — applies to the next run, so it is safe
 			// while the agent is busy.
 			configured := cfg.Models[agentCfg.Model]
-			sel := configured
 			// The effort pins on the session's effective model —
-			// the same sticky resolution the dialog offered levels
-			// for — so choosing an effort never moves the session
-			// off the model it actually runs on.
-			if _, effective := m.com.Workspace.AgentSessionStatus(m.session.ID); effective.ModelCfg.Model != "" {
-				sel = effective.ModelCfg
-			} else if override := common.SessionModelOverride(m.session); override != nil {
-				sel = *override
-			}
+			// the memoized probe, same resolution the dialog offered
+			// levels for — so choosing an effort never moves the
+			// session off the model it actually runs on.
+			sel := m.effectiveCoderModel(cfg)
 			sel.ReasoningEffort = msg.Effort
 			sessionID := m.session.ID
-			if m.session.ModelOverride == nil && sel.ReasoningEffort == configured.ReasoningEffort {
+			sameAsConfigured := sel.Provider == configured.Provider && sel.Model == configured.Model
+			if m.session.ModelOverride == nil && sameAsConfigured && sel.ReasoningEffort == configured.ReasoningEffort {
 				// Already resolves to this effort — persisting would
 				// only pin the configured model for no effect.
 				effort := common.FormatReasoningEffort(msg.Effort)
@@ -6229,7 +6225,7 @@ func (m *UI) openCommandsDialog() tea.Cmd {
 	hasTodos := hasSession && hasIncompleteTodos(m.session.Todos)
 	hasQueue := m.promptQueue.Shown() > 0
 
-	commands, err := dialog.NewCommands(m.com, sessionID, hasSession, hasTodos, hasQueue, m.isTransparent, m.customCommands, m.mcpPrompts, common.SessionModelOverride(m.session))
+	commands, err := dialog.NewCommands(m.com, sessionID, hasSession, hasTodos, hasQueue, m.isTransparent, m.customCommands, m.mcpPrompts, m.effectiveCoderModelPtr())
 	if err != nil {
 		return util.ReportError(err)
 	}
@@ -6237,6 +6233,37 @@ func (m *UI) openCommandsDialog() tea.Cmd {
 	m.dialog.OpenDialog(commands)
 
 	return commands.InitialCmd()
+}
+
+// effectiveCoderModelPtr is effectiveCoderModel in the pointer form the
+// commands dialog gates on — nil when there is no session, so the
+// configured slot applies.
+func (m *UI) effectiveCoderModelPtr() *config.SelectedModel {
+	if m.session == nil {
+		return nil
+	}
+	sel := m.effectiveCoderModel(m.com.Config())
+	return &sel
+}
+
+// effectiveCoderModel returns the session's resolved effective model
+// selection from the memoized workspace probe — the busy refresh already
+// fetches AgentSessionStatus off the Update goroutine, and probing here
+// would block it. Falls back to the persisted override or the configured
+// slot when no probe has landed; the configured slot when there is no
+// session.
+func (m *UI) effectiveCoderModel(cfg *config.Config) config.SelectedModel {
+	configured := cfg.Models[cfg.Agents[config.AgentCoder].Model]
+	if m.session == nil {
+		return configured
+	}
+	if em := m.agentModel.ModelCfg; em.Model != "" {
+		return em
+	}
+	if override := common.SessionModelOverride(m.session); override != nil {
+		return *override
+	}
+	return configured
 }
 
 // openReasoningDialog opens the reasoning effort dialog.
@@ -6250,7 +6277,7 @@ func (m *UI) openReasoningDialog() tea.Cmd {
 	if m.session != nil {
 		sessionID = m.session.ID
 	}
-	reasoningDialog, err := dialog.NewReasoning(m.com, sessionID, common.SessionModelOverride(m.session))
+	reasoningDialog, err := dialog.NewReasoning(m.com, sessionID, common.SessionModelOverride(m.session), m.effectiveCoderModel(m.com.Config()))
 	if err != nil {
 		return util.ReportError(err)
 	}

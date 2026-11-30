@@ -34,8 +34,9 @@ type Reasoning struct {
 	// pins the session's model override rather than the global slot.
 	// sessionModel is the session's persisted override — nil when the
 	// session follows the shared selection.
-	sessionID    string
-	sessionModel *config.SelectedModel
+	sessionID      string
+	sessionModel   *config.SelectedModel
+	effectiveModel config.SelectedModel
 
 	keyMap struct {
 		Select   key.Binding
@@ -62,8 +63,12 @@ var (
 
 // NewReasoning creates a new reasoning effort dialog. A non-empty
 // sessionID scopes the selection to that session's model override.
-func NewReasoning(com *common.Common, sessionID string, sessionModel *config.SelectedModel) (*Reasoning, error) {
-	r := &Reasoning{com: com, sessionID: sessionID, sessionModel: sessionModel}
+// effectiveModel is the session's resolved effective selection — the
+// caller reads it from the memoized workspace probe, since probing
+// here would block the UI goroutine; the zero selection falls back
+// to the persisted override or configured slot.
+func NewReasoning(com *common.Common, sessionID string, sessionModel *config.SelectedModel, effectiveModel config.SelectedModel) (*Reasoning, error) {
+	r := &Reasoning{com: com, sessionID: sessionID, sessionModel: sessionModel, effectiveModel: effectiveModel}
 
 	help := help.New()
 	help.Styles = com.Styles.DialogHelpStyles()
@@ -222,16 +227,13 @@ func (r *Reasoning) setReasoningItems() error {
 	}
 
 	// The session's effective model drives both the offered levels
-	// and the current marker. Resolution goes through the workspace
-	// so the whole pin chain applies — persisted override, in-memory
-	// pin, sticky last reply — not just the override row: a session
-	// stuck to its last reply's model would otherwise be offered the
-	// configured default's levels and silently re-pinned onto it.
+	// and the current marker — a session stuck to its last reply's
+	// model must be offered that model's levels, not the configured
+	// default's. The caller resolves it through the memoized probe;
+	// here the zero value just falls back to the override row.
 	selectedModel := cfg.Models[agentCfg.Model]
-	if r.sessionID != "" && r.com.Workspace != nil {
-		if _, effective := r.com.Workspace.AgentSessionStatus(r.sessionID); effective.ModelCfg.Model != "" {
-			selectedModel = effective.ModelCfg
-		}
+	if r.effectiveModel.Model != "" {
+		selectedModel = r.effectiveModel
 	} else if r.sessionModel != nil {
 		selectedModel = *r.sessionModel
 	}
