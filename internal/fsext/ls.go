@@ -274,8 +274,12 @@ func ListDirectory(initialPath string, ignorePatterns []string, depth, limit int
 
 	slog.Debug("Listing directory", "path", initialPath, "depth", depth, "limit", limit, "ignorePatterns", ignorePatterns)
 
+	// Follow is off: the entrypoint is pre-resolved by callers, and a
+	// symlink inside the tree must not lead the walk outside the
+	// approved root — it would expose names and structure of arbitrary
+	// directories without a permission prompt.
 	conf := fastwalk.Config{
-		Follow:   true,
+		Follow:   false,
 		ToSlash:  fastwalk.DefaultToSlash(),
 		Sort:     fastwalk.SortDirsFirst,
 		MaxDepth: depth,

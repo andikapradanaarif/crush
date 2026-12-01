@@ -57,3 +57,32 @@ func TestWriteToolWritesEmptyNewFile(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "", string(b))
 }
+
+func TestWriteToolWritesThroughSymlinkedParent(t *testing.T) {
+	t.Parallel()
+
+	// A write through a symlinked directory must land in the resolved
+	// physical target — the path the permission scope was computed
+	// from — rather than following a retargetable lexical path.
+	workingDir := t.TempDir()
+	real := t.TempDir()
+	require.NoError(t, os.Symlink(real, filepath.Join(workingDir, "link")))
+
+	ctx := context.WithValue(context.Background(), SessionIDContextKey, "test-session")
+	tool := NewWriteTool(&testutil.MockPermissionService{}, &mockHistoryService{}, mockFileTrackerService{}, workingDir)
+
+	input, err := json.Marshal(WriteParams{FilePath: filepath.Join("link", "out.txt"), Content: "pinned"})
+	require.NoError(t, err)
+
+	resp, err := tool.Run(ctx, fantasy.ToolCall{
+		ID:    "test-call",
+		Name:  WriteToolName,
+		Input: string(input),
+	})
+	require.NoError(t, err)
+	require.False(t, resp.IsError)
+
+	b, err := os.ReadFile(filepath.Join(real, "out.txt"))
+	require.NoError(t, err)
+	require.Equal(t, "pinned", string(b))
+}

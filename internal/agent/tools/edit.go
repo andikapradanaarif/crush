@@ -152,7 +152,7 @@ func createNewFile(edit editContext, filePath, content string, call fantasy.Tool
 		return resp, nil
 	}
 
-	if err = writeFileWithParents(filePath, []byte(content)); err != nil {
+	if err = writeFileWithParents(edit.root, filePath, []byte(content)); err != nil {
 		return fantasy.NewTextErrorResponse(fmt.Sprintf("Failed to write file: %s", err)), nil
 	}
 
@@ -240,8 +240,8 @@ func notFoundError(content, old string) error {
 // and records the read in the file tracker. Callers must convert line endings
 // before calling this function.
 func commitFileChange(edit editContext, sessionID, filePath, oldContent, newContent string) error {
-	if err := os.WriteFile(filePath, []byte(newContent), 0o644); err != nil {
-		return fmt.Errorf("failed to write file: %w", err)
+	if err := writeFileWithParents(edit.root, filePath, []byte(newContent)); err != nil {
+		return err
 	}
 
 	file, err := edit.files.GetByPathAndSession(edit.ctx, filePath, sessionID)

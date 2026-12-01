@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -130,7 +129,7 @@ func NewWriteTool(
 				return resp, nil
 			}
 
-			if err = writeFileWithParents(filePath, []byte(params.Content)); err != nil {
+			if err = writeFileWithParents(root, filePath, []byte(params.Content)); err != nil {
 				return fantasy.NewTextErrorResponse(fmt.Sprintf("Failed to write file: %s", err)), nil
 			}
 
@@ -172,22 +171,23 @@ func NewWriteTool(
 	)
 }
 
-// ensureParentDir creates the parent directories of path. Call it only
-// after the user has granted permission to write path.
-func ensureParentDir(path string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("failed to create parent directories: %w", err)
-	}
-	return nil
-}
-
 // writeFileWithParents writes data to path, creating any missing parent
 // directories. Call it only after write permission has been granted.
-func writeFileWithParents(path string, data []byte) error {
-	if err := ensureParentDir(path); err != nil {
-		return err
+// writeFileWithParents writes data to the resolved physical form of
+// path — the path the permission scope was computed from — refusing a
+// symlink swapped in while the prompt was open: approving target A must
+// never write target B. CreateNoFollow creates missing parents.
+func writeFileWithParents(root fsext.Root, path string, data []byte) error {
+	realPath, _ := root.Resolve(path)
+	outFile, err := fsext.CreateNoFollow(realPath, 0o644)
+	if err != nil {
+		return fmt.Errorf("failed to write file: %w", err)
 	}
-	if err := os.WriteFile(path, data, 0o644); err != nil {
+	if _, err := outFile.Write(data); err != nil {
+		outFile.Close()
+		return fmt.Errorf("failed to write file: %w", err)
+	}
+	if err := outFile.Close(); err != nil {
 		return fmt.Errorf("failed to write file: %w", err)
 	}
 	return nil

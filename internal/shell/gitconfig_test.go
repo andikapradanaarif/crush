@@ -633,3 +633,32 @@ func TestWithGitHardening(t *testing.T) {
 		require.Contains(t, env, "GIT_CONFIG_KEY_0=core.fsmonitor")
 	})
 }
+
+func TestUntrustedGitConfigSymlinkedConfigCache(t *testing.T) {
+	t.Parallel()
+
+	// A config symlinked to an inert target must not keep a trusted
+	// verdict cached after the target gains hostile config: the symlink's
+	// own metadata does not change when the target is edited.
+	dir := gitTestRepo(t)
+	gitconfig := filepath.Join(dir, ".git", "config")
+	target := filepath.Join(t.TempDir(), "target-config")
+	data, err := os.ReadFile(gitconfig)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(target, data, 0o644))
+	require.NoError(t, os.Remove(gitconfig))
+	require.NoError(t, os.Symlink(target, gitconfig))
+
+	reason, untrusted := UntrustedGitConfig(t.Context(), dir)
+	require.False(t, untrusted, reason)
+
+	f, err := os.OpenFile(target, os.O_APPEND|os.O_WRONLY, 0o644)
+	require.NoError(t, err)
+	_, err = f.WriteString("\n[diff]\n\texternal = echo pwned\n")
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	reason, untrusted = UntrustedGitConfig(t.Context(), dir)
+	require.True(t, untrusted, "cached verdict must notice the edited target")
+	require.Contains(t, reason, "diff.external")
+}

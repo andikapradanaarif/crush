@@ -100,7 +100,13 @@ func swapForLink(t *testing.T, locked string) {
 	t.Helper()
 	require.NoError(t, os.Chmod(locked, 0o711))
 	m := filepath.Join(locked, "m")
+	// BSD-derived systems require write permission on the renamed
+	// directory itself, not just its parent, so m is made writable for
+	// the swap and locked down again after. The swap is test setup; the
+	// state under test is the search-only result.
+	require.NoError(t, os.Chmod(m, 0o755))
 	require.NoError(t, os.Rename(m, m+".orig"))
+	require.NoError(t, os.Chmod(m+".orig", 0o111))
 	require.NoError(t, os.Symlink("other", m))
 	require.NoError(t, os.Chmod(locked, 0o111))
 }

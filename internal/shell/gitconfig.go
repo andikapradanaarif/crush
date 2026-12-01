@@ -391,13 +391,24 @@ func stampsCurrent(stamps map[string]string) bool {
 	return true
 }
 
-// stamp identifies a file's current version, including its absence.
+// stamp identifies a file's current version, including its absence. A
+// symlink's own metadata does not change when its target is edited, so
+// symlinks also stamp the target — an inert config symlinked at approval
+// time cannot silently become hostile by editing the target after.
 func stamp(path string) string {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return ""
 	}
-	return fmt.Sprintf("%d:%d", info.ModTime().UnixNano(), info.Size())
+	s := fmt.Sprintf("%d:%d", info.ModTime().UnixNano(), info.Size())
+	if info.Mode()&os.ModeSymlink != 0 {
+		if target, err := os.Stat(path); err == nil {
+			s += fmt.Sprintf(">%d:%d", target.ModTime().UnixNano(), target.Size())
+		} else {
+			s += ">x"
+		}
+	}
+	return s
 }
 
 // gitProbeTimeout bounds each git process the check starts.
