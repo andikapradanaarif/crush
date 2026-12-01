@@ -280,7 +280,7 @@ func TestOption_UIScrollSpeed(t *testing.T) {
 	ui := result["options"].(map[string]any)["tui"].(map[string]any)
 	require.Equal(t, 2.5, ui["scroll_speed"])
 
-	for _, bad := range []string{"abc", "0", "-1"} {
+	for _, bad := range []string{"abc", "0", "-1", "NaN", "+Inf", "-Inf", "inf"} {
 		_, err = LoadShellConfig(t.Context(), path, []byte(`option ui scroll-speed `+bad))
 		require.Error(t, err, "scroll-speed %q must be rejected", bad)
 		require.Contains(t, err.Error(), "positive finite number")
