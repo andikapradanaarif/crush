@@ -578,6 +578,10 @@ func (b *Backend) CreateWorkspace(args proto.Workspace) (*Workspace, proto.Works
 
 	appWorkspace, err := app.New(b.ctx, conn, cfg, skillsMgr)
 	if err != nil {
+		// Connect pooled this workspace's reference and data-dir lock;
+		// the workspace never exists to release them, so a failure here
+		// must pair the acquisition or a retry stays blocked.
+		_ = db.Release(cfg.Config().Options.DataDirectory)
 		return nil, proto.Workspace{}, fmt.Errorf("failed to create app workspace: %w", err)
 	}
 

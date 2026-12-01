@@ -327,9 +327,18 @@ type coordinator struct {
 	buildsMu sync.Mutex
 	builds   map[buildKey]*sharedBuild
 
-	// sessionModels is the selection each session is pinned to.
+	// sessionModels is the selection each session is explicitly
+	// pinned to in memory — CLI --model/--reasoning-effort and the
+	// ephemeral session-model endpoint. Explicit pins outrank even
+	// the persisted override: they are newer, per-process intent.
 	sessionModelsMu sync.Mutex
 	sessionModels   map[string]config.SelectedModel
+	// sessionImplicitPins materializes sticky resolution — a fresh
+	// session's first default, or the model of its last reply — so
+	// later picks elsewhere can't move the session. Bookkeeping, not
+	// intent: it ranks BELOW the persisted override, which is why it
+	// must be a separate lane from the explicit pins.
+	sessionImplicitPins map[string]config.SelectedModel
 
 	// dispatched tracks detached subagents by parent session and label.
 	dispatched *csync.Map[string, *dispatchedAgent]
@@ -1516,26 +1525,38 @@ func (c *coordinator) buildAgent(ctx context.Context, ready *errgroup.Group, pro
 }
 
 // resolveSessionModels wraps a shared model-set resolver with session-aware
-// resolution: a persisted override pins strongest, then the in-memory
-// session pin (which dispatch writes on the session's first run), then
-// the shared default. No ctx — both pin layers are in-memory lookups.
+// resolution: an explicit ephemeral pin (CLI flags, the ephemeral
+// endpoint) pins strongest as the newest intent, then the persisted
+// override, then the implicit sticky-materialization pin, then the
+// shared default. No ctx — all pin layers are in-memory lookups.
 func (c *coordinator) resolveSessionModels(shared func() ModelSet, isSubAgent bool) func(string) ModelSet {
 	return func(sessionID string) ModelSet {
 		if sessionID != "" {
-			if sel, ok := c.sessionModelOverride(sessionID); ok {
-				if m, err := c.selectionModel(sel, isSubAgent); err == nil {
-					s := shared()
-					s.Large = m
+			serve := func(sel config.SelectedModel) (ModelSet, bool) {
+				m, err := c.selectionModel(sel, isSubAgent)
+				if err != nil {
+					return ModelSet{}, false
+				}
+				s := shared()
+				s.Large = m
+				return s, true
+			}
+			c.sessionModelsMu.Lock()
+			explicit, pinned := c.sessionModels[sessionID]
+			implicit, implicitPinned := c.sessionImplicitPins[sessionID]
+			c.sessionModelsMu.Unlock()
+			if pinned {
+				if s, ok := serve(explicit); ok {
 					return s
 				}
 			}
-			c.sessionModelsMu.Lock()
-			sel, ok := c.sessionModels[sessionID]
-			c.sessionModelsMu.Unlock()
-			if ok {
-				if m, err := c.selectionModel(sel, isSubAgent); err == nil {
-					s := shared()
-					s.Large = m
+			if sel, ok := c.sessionModelOverride(sessionID); ok {
+				if s, ok := serve(sel); ok {
+					return s
+				}
+			}
+			if implicitPinned {
+				if s, ok := serve(implicit); ok {
 					return s
 				}
 			}

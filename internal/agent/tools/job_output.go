@@ -119,6 +119,7 @@ func newJobOutputTool(spillDir string, jobs BackgroundJobs, cmdLog cmdlog.Servic
 				Description:      bgShell.Description,
 				Done:             result.Done,
 				WorkingDirectory: bgShell.WorkingDir,
+				ExitCode:         result.ExitCode,
 			}
 
 			text := fmt.Sprintf("Status: %s\n\n%s", status, result.Text)

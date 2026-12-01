@@ -156,22 +156,31 @@ func (c *coordinator) smallOnlyModels() ModelSet {
 	return ModelSet{Large: small, Small: small}
 }
 
-// sessionSelection returns what a session runs on, in priority order: its
-// persisted override pin, else its in-memory pin, else the model of its last
-// reply while that is still offered, else the default. sticky is false only
-// for the default, which a session follows until its first turn.
+// sessionSelection returns what a session runs on, in priority order: an
+// explicit in-memory pin (newest per-process intent — CLI --model, the
+// ephemeral endpoint), then the persisted override, then the implicit
+// sticky-materialization pin, then the model of its last reply while
+// that is still offered, else the default. sticky is false only for the
+// default, which a session follows until its first turn.
 func (c *coordinator) sessionSelection(ctx context.Context, sessionID string) (sel config.SelectedModel, sticky bool, err error) {
-	// A persisted override is the strongest pin: explicit user intent that
-	// survives restarts.
+	// An explicit ephemeral pin is the strongest lane: it is always
+	// newer intent than anything durable, written for this process.
+	c.sessionModelsMu.Lock()
+	pin, pinned := c.sessionModels[sessionID]
+	implicit, implicitPinned := c.sessionImplicitPins[sessionID]
+	c.sessionModelsMu.Unlock()
+	if pinned {
+		return pin, true, nil
+	}
+
+	// A persisted override is explicit user intent that survives
+	// restarts; it outranks bookkeeping but not newer ephemeral intent.
 	if override, ok := c.sessionModelOverride(sessionID); ok {
 		return override, true, nil
 	}
 
-	c.sessionModelsMu.Lock()
-	pin, pinned := c.sessionModels[sessionID]
-	c.sessionModelsMu.Unlock()
-	if pinned {
-		return pin, true, nil
+	if implicitPinned {
+		return implicit, true, nil
 	}
 
 	cfg := c.cfg.Config()
@@ -226,8 +235,14 @@ func (c *coordinator) sessionModel(ctx context.Context, sessionID string, pin bo
 	}
 	if sticky || pin {
 		c.sessionModelsMu.Lock()
-		if _, ok := c.sessionModels[sessionID]; !ok {
-			c.setSessionModelLocked(sessionID, sel)
+		// Materialize the resolution as an implicit pin — unless any
+		// lane already holds one. An explicit pin is newer intent and
+		// outranks this write anyway; a second implicit write would
+		// only noise over the first.
+		_, explicit := c.sessionModels[sessionID]
+		_, implicit := c.sessionImplicitPins[sessionID]
+		if !explicit && !implicit {
+			c.setSessionImplicitPinLocked(sessionID, sel)
 		}
 		c.sessionModelsMu.Unlock()
 	}
@@ -263,6 +278,13 @@ func (c *coordinator) setSessionModelLocked(sessionID string, sel config.Selecte
 	c.sessionModels[sessionID] = sel
 }
 
+func (c *coordinator) setSessionImplicitPinLocked(sessionID string, sel config.SelectedModel) {
+	if c.sessionImplicitPins == nil {
+		c.sessionImplicitPins = make(map[string]config.SelectedModel)
+	}
+	c.sessionImplicitPins[sessionID] = sel
+}
+
 // SetSessionModelOverride pins the session's large model slot to the given
 // selection, consulting the shared build so the pin serves the same client
 // every other user of the selection shares. The pin applies from the next
@@ -283,9 +305,10 @@ func (c *coordinator) SetSessionModelOverride(ctx context.Context, sessionID str
 	c.modelOverrides.Set(sessionID, model)
 	c.modelOverrideGen[sessionID]++
 	c.modelOverrideMu.Unlock()
-	// The in-memory pin must not shadow the override's selection: the
-	// override wins resolution either way, but clearing it later must fall
-	// back to stickiness, not to a stale pin of the override itself.
+	// An explicit ephemeral pin outranks even the override, so it must
+	// not survive being superseded by newer durable intent — and
+	// clearing the override later must fall back to stickiness, not to
+	// a stale pin of the override itself.
 	c.sessionModelsMu.Lock()
 	delete(c.sessionModels, sessionID)
 	c.sessionModelsMu.Unlock()

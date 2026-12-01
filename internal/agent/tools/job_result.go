@@ -18,6 +18,10 @@ type JobResult struct {
 	Text   string
 	Done   bool
 	Failed bool
+	// ExitCode is the completed job's machine-readable verdict, so
+	// done + exit 0 stays distinguishable from a nonzero exit by
+	// metadata alone. Meaningful only when Done.
+	ExitCode int
 }
 
 // ReadJobResult reads job's output as job_output and job reports show it.
@@ -32,8 +36,10 @@ func ReadJobResult(job *shell.BackgroundShell, spillDir string) JobResult {
 		parts = append(parts, stderr)
 	}
 	msg := ""
+	exitCode := 0
 	if done {
 		msg = shell.Describe(err)
+		exitCode = shell.ExitCode(err)
 	}
 	if msg != "" {
 		parts = append(parts, msg)
@@ -43,7 +49,7 @@ func ReadJobResult(job *shell.BackgroundShell, spillDir string) JobResult {
 	if text == "" {
 		text = BashNoOutput
 	}
-	return JobResult{Text: text, Done: done, Failed: msg != ""}
+	return JobResult{Text: text, Done: done, Failed: msg != "", ExitCode: exitCode}
 }
 
 // JobLabel names a job by its description, or else its command, on one

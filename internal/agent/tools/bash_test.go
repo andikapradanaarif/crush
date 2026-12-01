@@ -724,6 +724,32 @@ func TestJobOutput_CarriesPreRunHead(t *testing.T) {
 		"the job's stamped pre reaches the recorded run")
 }
 
+// A finished job's exit code is the machine-readable verdict the
+// metadata contract promises — exit_code must distinguish a failed
+// job from a clean exit without parsing the text.
+func TestJobOutput_ReportsExitCode(t *testing.T) {
+	workingDir := t.TempDir()
+	tool := NewJobOutputTool(workingDir, BackgroundJobs{}, nil, nil)
+	ctx := context.WithValue(context.Background(), SessionIDContextKey, "test-session")
+
+	bgManager := shell.GetBackgroundShellManager()
+	bgShell, err := bgManager.Start(ctx, shell.JobScope{Session: "test-session"}, workingDir, nil, shell.CoreutilsTurtle, "exit 3", "", config.DefaultMaxBackgroundJobs, "")
+	require.NoError(t, err)
+	bgShell.MarkBackground()
+	bgShell.Wait()
+	defer func() { _ = bgManager.Remove(bgShell.ID) }()
+
+	input, err := json.Marshal(JobOutputParams{ShellID: bgShell.ID})
+	require.NoError(t, err)
+	resp, err := tool.Run(ctx, fantasy.ToolCall{ID: "c1", Name: JobOutputToolName, Input: string(input)})
+	require.NoError(t, err)
+
+	var meta JobOutputResponseMetadata
+	require.NoError(t, json.Unmarshal([]byte(resp.Metadata), &meta))
+	require.True(t, meta.Done)
+	require.Equal(t, 3, meta.ExitCode, "a failed job must not serialize as exit_code 0")
+}
+
 func TestResolveBlockedCommands(t *testing.T) {
 	t.Parallel()
 

@@ -130,3 +130,87 @@ func TestSessionModelOverride_RehydratesFromSessionRow(t *testing.T) {
 	require.Empty(t, marker.Model, "the negative marker is the zero selection")
 	require.Equal(t, config.SelectedModel{}, marker)
 }
+
+// TestSessionModels_ExplicitPinOutranksPersistedOverride pins the merge
+// integration contract for CLI --model/--reasoning-effort: the explicit
+// ephemeral pin written for a local non-interactive run is newer
+// per-process intent than the persisted override, so resolution must
+// return it — while an implicit sticky-materialization pin, being mere
+// bookkeeping, must never shadow a persisted override.
+func TestSessionModels_ExplicitPinOutranksPersistedOverride(t *testing.T) {
+	t.Parallel()
+	env := newSessionModelTestEnv(t)
+	ctx := t.Context()
+
+	env.coord.cfg.Config().Providers.Set("test-openai-compat", config.ProviderConfig{
+		ID:      "test-openai-compat",
+		Name:    "Test",
+		Type:    openaicompat.Name,
+		BaseURL: "http://127.0.0.1:0/v1",
+		APIKey:  "test",
+		Models:  []catwalk.Model{{ID: "override-model"}, {ID: "pin-model"}},
+	})
+
+	sess, err := env.sessions.Create(ctx, "continued session")
+	require.NoError(t, err)
+
+	overrideSel := config.SelectedModel{Provider: "test-openai-compat", Model: "override-model"}
+	require.NoError(t, env.coord.SetSessionModelOverride(ctx, sess.ID, overrideSel))
+
+	resolve := env.coord.resolveSessionModels(func() ModelSet {
+		shared := Model{ModelCfg: config.SelectedModel{Provider: "shared", Model: "shared-large"}}
+		return ModelSet{Large: shared, Small: shared}
+	}, false)
+
+	got := resolve(sess.ID)
+	require.Equal(t, "override-model", got.Large.ModelCfg.Model,
+		"before any ephemeral intent, the persisted override applies")
+
+	// crush run --continue --model B: the explicit ephemeral pin wins
+	// over the persisted override.
+	pinSel := config.SelectedModel{Provider: "test-openai-compat", Model: "pin-model"}
+	require.NoError(t, env.coord.SetSessionModel(ctx, sess.ID, pinSel))
+	got = resolve(sess.ID)
+	require.Equal(t, "pin-model", got.Large.ModelCfg.Model,
+		"an explicit ephemeral pin is newer intent than the persisted override")
+
+	// And sessionSelection agrees — SessionModel consumers see the pin too.
+	sel, sticky, err := env.coord.sessionSelection(ctx, sess.ID)
+	require.NoError(t, err)
+	require.True(t, sticky)
+	require.Equal(t, "pin-model", sel.Model)
+}
+
+// TestSessionModels_ImplicitPinYieldsToOverride pins the reversal guard:
+// the implicit sticky-materialization pin is bookkeeping, so a persisted
+// override written after it still wins.
+func TestSessionModels_ImplicitPinYieldsToOverride(t *testing.T) {
+	t.Parallel()
+	env := newSessionModelTestEnv(t)
+	ctx := t.Context()
+
+	sess, err := env.sessions.Create(ctx, "sticky session")
+	require.NoError(t, err)
+
+	// Simulate the sticky materialization a first turn writes.
+	env.coord.sessionModelsMu.Lock()
+	env.coord.setSessionImplicitPinLocked(sess.ID, config.SelectedModel{Provider: "test-openai-compat", Model: "override-model"})
+	env.coord.sessionModelsMu.Unlock()
+
+	// A persisted override written later must still win.
+	env.coord.cfg.Config().Providers.Set("test-openai-compat", config.ProviderConfig{
+		ID:      "test-openai-compat",
+		Name:    "Test",
+		Type:    openaicompat.Name,
+		BaseURL: "http://127.0.0.1:0/v1",
+		APIKey:  "test",
+		Models:  []catwalk.Model{{ID: "override-model"}, {ID: "user-model"}},
+	})
+	userSel := config.SelectedModel{Provider: "test-openai-compat", Model: "user-model"}
+	require.NoError(t, env.coord.SetSessionModelOverride(ctx, sess.ID, userSel))
+
+	sel, _, err := env.coord.sessionSelection(ctx, sess.ID)
+	require.NoError(t, err)
+	require.Equal(t, "user-model", sel.Model,
+		"the override is intent; the implicit pin is only bookkeeping")
+}
