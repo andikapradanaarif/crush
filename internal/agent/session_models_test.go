@@ -175,9 +175,10 @@ func TestSessionModels_ExplicitPinOutranksPersistedOverride(t *testing.T) {
 		"an explicit ephemeral pin is newer intent than the persisted override")
 
 	// And sessionSelection agrees — SessionModel consumers see the pin too.
-	sel, sticky, err := env.coord.sessionSelection(ctx, sess.ID)
+	sel, lane, err := env.coord.sessionSelection(ctx, sess.ID)
 	require.NoError(t, err)
-	require.True(t, sticky)
+	require.True(t, lane.sticky())
+	require.Equal(t, laneExplicit, lane)
 	require.Equal(t, "pin-model", sel.Model)
 }
 
@@ -213,4 +214,44 @@ func TestSessionModels_ImplicitPinYieldsToOverride(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "user-model", sel.Model,
 		"the override is intent; the implicit pin is only bookkeeping")
+}
+
+// TestSessionModels_ClearedOverrideLeavesNoStalePin pins the finding's
+// exact sequence: a session whose override is merely probed (or run)
+// must not keep the override selection after the override is cleared —
+// the override is durable state, so resolution never copies it into the
+// implicit lane.
+func TestSessionModels_ClearedOverrideLeavesNoStalePin(t *testing.T) {
+	t.Parallel()
+	env := newSessionModelTestEnv(t)
+	ctx := t.Context()
+
+	sess, err := env.sessions.Create(ctx, "override probe victim")
+	require.NoError(t, err)
+
+	overrideSel := config.SelectedModel{Provider: "test-openai-compat", Model: "override-model"}
+	require.NoError(t, env.coord.SetSessionModelOverride(ctx, sess.ID, overrideSel))
+
+	// Probe like the UI does, and resolve like a turn does — both used
+	// to materialize the override into the implicit lane.
+	_, err = env.coord.SessionModel(ctx, sess.ID)
+	require.NoError(t, err)
+	_, err = env.coord.modelForSession(ctx, sess.ID)
+	require.NoError(t, err)
+
+	env.coord.ClearSessionModelOverride(sess.ID)
+
+	resolve := env.coord.resolveSessionModels(func() ModelSet {
+		shared := Model{ModelCfg: config.SelectedModel{Provider: "shared", Model: "shared-large"}}
+		return ModelSet{Large: shared, Small: shared}
+	}, false)
+	got := resolve(sess.ID)
+	require.Equal(t, "shared-large", got.Large.ModelCfg.Model,
+		"clearing the override must return the session to the shared selection")
+
+	env.coord.sessionModelsMu.Lock()
+	_, implicitPinned := env.coord.sessionImplicitPins[sess.ID]
+	env.coord.sessionModelsMu.Unlock()
+	require.False(t, implicitPinned,
+		"an override-sourced selection must never enter the implicit lane")
 }

@@ -156,13 +156,32 @@ func (c *coordinator) smallOnlyModels() ModelSet {
 	return ModelSet{Large: small, Small: small}
 }
 
+// selectionLane identifies which resolution lane a session's selection
+// came from. The lane matters for materialization: override and
+// last-reply resolutions are already backed by durable state (the
+// session row, the transcript), while the default is not — a fresh
+// session following the default needs an implicit pin so a later pick
+// elsewhere can't move it mid-flight.
+type selectionLane int
+
+const (
+	laneDefault   selectionLane = iota // follows the default; not sticky
+	laneLastReply                      // sticky transcript derivation
+	laneImplicit                       // materialized bookkeeping pin
+	laneOverride                       // persisted override
+	laneExplicit                       // ephemeral explicit pin
+)
+
+// sticky reports whether the session holds the lane's selection rather
+// than following the default.
+func (l selectionLane) sticky() bool { return l != laneDefault }
+
 // sessionSelection returns what a session runs on, in priority order: an
 // explicit in-memory pin (newest per-process intent — CLI --model, the
 // ephemeral endpoint), then the persisted override, then the implicit
 // sticky-materialization pin, then the model of its last reply while
-// that is still offered, else the default. sticky is false only for the
-// default, which a session follows until its first turn.
-func (c *coordinator) sessionSelection(ctx context.Context, sessionID string) (sel config.SelectedModel, sticky bool, err error) {
+// that is still offered, else the default.
+func (c *coordinator) sessionSelection(ctx context.Context, sessionID string) (sel config.SelectedModel, lane selectionLane, err error) {
 	// An explicit ephemeral pin is the strongest lane: it is always
 	// newer intent than anything durable, written for this process.
 	c.sessionModelsMu.Lock()
@@ -170,38 +189,38 @@ func (c *coordinator) sessionSelection(ctx context.Context, sessionID string) (s
 	implicit, implicitPinned := c.sessionImplicitPins[sessionID]
 	c.sessionModelsMu.Unlock()
 	if pinned {
-		return pin, true, nil
+		return pin, laneExplicit, nil
 	}
 
 	// A persisted override is explicit user intent that survives
 	// restarts; it outranks bookkeeping but not newer ephemeral intent.
 	if override, ok := c.sessionModelOverride(sessionID); ok {
-		return override, true, nil
+		return override, laneOverride, nil
 	}
 
 	if implicitPinned {
-		return implicit, true, nil
+		return implicit, laneImplicit, nil
 	}
 
 	cfg := c.cfg.Config()
 	def, configured := cfg.Models[config.SelectedModelTypeLarge]
 	if !configured {
-		return config.SelectedModel{}, false, fmt.Errorf("%s %w", config.SelectedModelTypeLarge, errModelNotSelected)
+		return config.SelectedModel{}, laneDefault, fmt.Errorf("%s %w", config.SelectedModelTypeLarge, errModelNotSelected)
 	}
 	last, err := c.lastReplyModel(ctx, sessionID)
 	if err != nil {
-		return config.SelectedModel{}, false, err
+		return config.SelectedModel{}, laneDefault, err
 	}
 	switch {
 	case last.Model == "":
-		return def, false, nil
+		return def, laneDefault, nil
 	case last.Provider == def.Provider && last.Model == def.Model:
-		return def, true, nil
+		return def, laneLastReply, nil
 	case !cfg.IsModelAvailable(last.Provider, last.Model):
 		slog.Debug("Not resuming a session on a model no longer offered", "provider", last.Provider, "model", last.Model)
-		return def, false, nil
+		return def, laneDefault, nil
 	}
-	return last, true, nil
+	return last, laneLastReply, nil
 }
 
 // lastReplyModel returns the model of a session's last reply, zero if none.
@@ -225,7 +244,7 @@ func (c *coordinator) lastReplyModel(ctx context.Context, sessionID string) (con
 // sessionModel serves a session's model. pin keeps the default for a session
 // that has none yet, so a later pick elsewhere can't move it.
 func (c *coordinator) sessionModel(ctx context.Context, sessionID string, pin bool) (Model, error) {
-	sel, sticky, err := c.sessionSelection(ctx, sessionID)
+	sel, lane, err := c.sessionSelection(ctx, sessionID)
 	if err != nil {
 		return Model{}, err
 	}
@@ -233,12 +252,20 @@ func (c *coordinator) sessionModel(ctx context.Context, sessionID string, pin bo
 	if err != nil {
 		return Model{}, err
 	}
-	if sticky || pin {
+	// Materialize the resolution as an implicit pin where upstream
+	// semantics need it: transcript-stickiness, so the session stays
+	// pinned to its reply selection even if that model leaves the
+	// catalog (surfacing the build error rather than silently
+	// migrating), and the pinned default of a fresh session, so a later
+	// pick elsewhere can't move it mid-flight. Never materialize
+	// override-sourced selections — the override is already durable in
+	// the session row, and copying it into the lane would leave a
+	// stale pin behind when the override is cleared. Explicit and
+	// implicit lanes already hold their own record, so the
+	// write-if-absent below is a no-op for them either way.
+	materialize := lane == laneLastReply || (pin && lane == laneDefault)
+	if materialize {
 		c.sessionModelsMu.Lock()
-		// Materialize the resolution as an implicit pin — unless any
-		// lane already holds one. An explicit pin is newer intent and
-		// outranks this write anyway; a second implicit write would
-		// only noise over the first.
 		_, explicit := c.sessionModels[sessionID]
 		_, implicit := c.sessionImplicitPins[sessionID]
 		if !explicit && !implicit {
