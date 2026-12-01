@@ -65,18 +65,23 @@ func TestUseCoderAgent(t *testing.T) {
 			t.Parallel()
 
 			var (
-				mu   sync.Mutex
-				sets []string
+				mu      sync.Mutex
+				sets    []string
+				current = tt.main
 			)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/v1/workspaces/ws/agent":
-					require.NoError(t, json.NewEncoder(w).Encode(proto.AgentInfo{MainAgent: tt.main}))
+					mu.Lock()
+					main := current
+					mu.Unlock()
+					require.NoError(t, json.NewEncoder(w).Encode(proto.AgentInfo{MainAgent: main}))
 				case "/v1/workspaces/ws/agent/main":
 					var req proto.AgentSetMainRequest
 					require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
 					mu.Lock()
 					sets = append(sets, req.AgentID)
+					current = req.AgentID
 					mu.Unlock()
 				default:
 					t.Errorf("unexpected request %s", r.URL.Path)
@@ -97,4 +102,52 @@ func TestUseCoderAgent(t *testing.T) {
 			require.Equal(t, tt.wantSets, sets)
 		})
 	}
+
+	t.Run("restore does not stomp a mid-run switch", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			mu      sync.Mutex
+			sets    []string
+			current = config.AgentPlan
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/workspaces/ws/agent":
+				mu.Lock()
+				main := current
+				mu.Unlock()
+				require.NoError(t, json.NewEncoder(w).Encode(proto.AgentInfo{MainAgent: main}))
+			case "/v1/workspaces/ws/agent/main":
+				var req proto.AgentSetMainRequest
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+				mu.Lock()
+				sets = append(sets, req.AgentID)
+				current = req.AgentID
+				mu.Unlock()
+			default:
+				t.Errorf("unexpected request %s", r.URL.Path)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		u, err := url.Parse(srv.URL)
+		require.NoError(t, err)
+		c, err := client.NewClient(t.TempDir(), "tcp", u.Host)
+		require.NoError(t, err)
+
+		restore, err := useCoderAgent(t.Context(), c, "ws")
+		require.NoError(t, err)
+
+		// Another client deliberately leaves coder while the run is
+		// still active; the restore must not force plan back over it.
+		mu.Lock()
+		current = "some-other-agent"
+		mu.Unlock()
+		restore()
+
+		mu.Lock()
+		defer mu.Unlock()
+		require.Equal(t, []string{config.AgentCoder}, sets,
+			"the restore must not switch an agent the run no longer owns")
+	})
 }

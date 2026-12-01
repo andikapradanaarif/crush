@@ -267,7 +267,6 @@ func TestOption_UIExitBanner(t *testing.T) {
 	require.Contains(t, err.Error(), "expects default, compact, or none")
 }
 
-
 func TestOption_UIScrollSpeed(t *testing.T) {
 	t.Parallel()
 
@@ -284,7 +283,7 @@ func TestOption_UIScrollSpeed(t *testing.T) {
 	for _, bad := range []string{"abc", "0", "-1"} {
 		_, err = LoadShellConfig(t.Context(), path, []byte(`option ui scroll-speed `+bad))
 		require.Error(t, err, "scroll-speed %q must be rejected", bad)
-		require.Contains(t, err.Error(), "positive number")
+		require.Contains(t, err.Error(), "positive finite number")
 	}
 }
 

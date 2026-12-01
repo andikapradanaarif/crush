@@ -65,15 +65,21 @@ func TestDeleteRemovesChildSessions(t *testing.T) {
 	impl.estimatedUsageMu.RUnlock()
 	require.False(t, tracked, "estimated usage of deleted children must be cleared")
 
-	// Only the requested session is announced.
+	// The parent is announced first, then one event per removed
+	// descendant — the coordinator's deletion watcher depends on them
+	// to drop per-session runtime state. Descendant order is not part
+	// of the contract, so compare as a set.
 	ev := <-events
 	require.Equal(t, pubsub.DeletedEvent, ev.Type)
 	require.Equal(t, parent.ID, ev.Payload.ID)
-	select {
-	case ev := <-events:
-		t.Fatalf("unexpected event %v for session %s", ev.Type, ev.Payload.ID)
-	default:
+	descendantEvents := map[string]bool{}
+	for range 2 {
+		ev := <-events
+		require.Equal(t, pubsub.DeletedEvent, ev.Type)
+		descendantEvents[ev.Payload.ID] = true
 	}
+	require.Equal(t, map[string]bool{child.ID: true, grandchild.ID: true}, descendantEvents,
+		"every deleted descendant must be announced exactly once")
 
 	// Unrelated sessions and their children are untouched.
 	for _, sessionID := range []string{other.ID, otherChild.ID} {

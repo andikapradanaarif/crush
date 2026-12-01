@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -360,8 +361,8 @@ func optionUI(options map[string]any, args []string, stderr io.Writer) error {
 		ui["exit_banner"] = value
 	case "scroll-speed":
 		parsed, err := strconv.ParseFloat(value, 64)
-		if err != nil || parsed <= 0 {
-			return usage(stderr, fmt.Sprintf("option ui scroll-speed expects a positive number, got %q", value))
+		if err != nil || parsed <= 0 || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+			return usage(stderr, fmt.Sprintf("option ui scroll-speed expects a positive finite number, got %q", value))
 		}
 		ui["scroll_speed"] = parsed
 	case "completions-max-depth", "completions-max-items":

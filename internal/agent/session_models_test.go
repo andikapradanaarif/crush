@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/csync"
 	"github.com/charmbracelet/crush/internal/db"
+	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/stretchr/testify/require"
 )
@@ -44,6 +45,7 @@ func newSessionModelTestEnv(t *testing.T) *sessionModelTestEnv {
 		coord: &coordinator{
 			cfg:            cfg,
 			sessions:       sessions,
+			messages:       message.NewService(db.New(conn)),
 			modelOverrides: csync.NewMap[string, config.SelectedModel](),
 		},
 		sessions: sessions,
@@ -254,4 +256,53 @@ func TestSessionModels_ClearedOverrideLeavesNoStalePin(t *testing.T) {
 	env.coord.sessionModelsMu.Unlock()
 	require.False(t, implicitPinned,
 		"an override-sourced selection must never enter the implicit lane")
+}
+
+// TestSessionModels_TranscriptOutranksImplicitPin pins the reordering:
+// an implicit pin materialized before the session's first turn must not
+// shadow the newer truth of the transcript once the session has replied
+// on a different model (e.g. under a since-cleared override).
+func TestSessionModels_TranscriptOutranksImplicitPin(t *testing.T) {
+	t.Parallel()
+	env := newSessionModelTestEnv(t)
+	ctx := t.Context()
+
+	env.coord.cfg.Config().Providers.Set("test-openai-compat", config.ProviderConfig{
+		ID:      "test-openai-compat",
+		Name:    "Test",
+		Type:    openaicompat.Name,
+		BaseURL: "http://127.0.0.1:0/v1",
+		APIKey:  "test",
+		Models:  []catwalk.Model{{ID: "override-model"}, {ID: "pin-model"}},
+	})
+
+	// A configured default is required for resolution to reach the
+	// transcript lanes at all.
+	env.coord.cfg.Config().Models[config.SelectedModelTypeLarge] = config.SelectedModel{
+		Provider: "test-openai-compat", Model: "pin-model",
+	}
+
+	sess, err := env.sessions.Create(ctx, "transcript moves on")
+	require.NoError(t, err)
+
+	// The first turn froze the then-default A into the implicit lane.
+	env.coord.sessionModelsMu.Lock()
+	env.coord.setSessionImplicitPinLocked(sess.ID, config.SelectedModel{Provider: "test-openai-compat", Model: "pin-model"})
+	env.coord.sessionModelsMu.Unlock()
+
+	// The session later genuinely replied on B (under a since-cleared
+	// override). Wire the transcript record directly.
+	_, err = env.coord.messages.Create(ctx, sess.ID, message.CreateMessageParams{
+		Role:     message.Assistant,
+		Parts:    []message.ContentPart{message.TextContent{Text: "reply"}},
+		Provider: "test-openai-compat",
+		Model:    "override-model",
+	})
+	require.NoError(t, err)
+
+	sel, lane, err := env.coord.sessionSelection(ctx, sess.ID)
+	require.NoError(t, err)
+	require.Equal(t, laneLastReply, lane)
+	require.Equal(t, "override-model", sel.Model,
+		"the transcript is newer truth than the stale materialization")
 }

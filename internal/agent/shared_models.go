@@ -178,9 +178,9 @@ func (l selectionLane) sticky() bool { return l != laneDefault }
 
 // sessionSelection returns what a session runs on, in priority order: an
 // explicit in-memory pin (newest per-process intent — CLI --model, the
-// ephemeral endpoint), then the persisted override, then the implicit
-// sticky-materialization pin, then the model of its last reply while
-// that is still offered, else the default.
+// ephemeral endpoint), then the persisted override, then the model of
+// its last reply while that is still offered, then the implicit
+// sticky-materialization pin, else the default.
 func (c *coordinator) sessionSelection(ctx context.Context, sessionID string) (sel config.SelectedModel, lane selectionLane, err error) {
 	// An explicit ephemeral pin is the strongest lane: it is always
 	// newer intent than anything durable, written for this process.
@@ -198,29 +198,38 @@ func (c *coordinator) sessionSelection(ctx context.Context, sessionID string) (s
 		return override, laneOverride, nil
 	}
 
-	if implicitPinned {
-		return implicit, laneImplicit, nil
-	}
-
 	cfg := c.cfg.Config()
 	def, configured := cfg.Models[config.SelectedModelTypeLarge]
 	if !configured {
 		return config.SelectedModel{}, laneDefault, fmt.Errorf("%s %w", config.SelectedModelTypeLarge, errModelNotSelected)
 	}
+	// Transcript stickiness outranks the implicit pin: the pin is
+	// bookkeeping materialized at an earlier resolution, while the
+	// transcript records what the session actually ran most recently.
+	// They only diverge when the session replied under an override or
+	// ephemeral pin — newer truth the stale pin must not shadow. The
+	// pin still governs what the transcript cannot: a fresh session's
+	// frozen default (no replies yet) and a reply model that left the
+	// catalog (surfacing the build error rather than migrating).
 	last, err := c.lastReplyModel(ctx, sessionID)
 	if err != nil {
 		return config.SelectedModel{}, laneDefault, err
 	}
 	switch {
 	case last.Model == "":
-		return def, laneDefault, nil
+		// No transcript yet — the implicit pin is the only record.
 	case last.Provider == def.Provider && last.Model == def.Model:
 		return def, laneLastReply, nil
 	case !cfg.IsModelAvailable(last.Provider, last.Model):
 		slog.Debug("Not resuming a session on a model no longer offered", "provider", last.Provider, "model", last.Model)
-		return def, laneDefault, nil
+	default:
+		return last, laneLastReply, nil
 	}
-	return last, laneLastReply, nil
+
+	if implicitPinned {
+		return implicit, laneImplicit, nil
+	}
+	return def, laneDefault, nil
 }
 
 // lastReplyModel returns the model of a session's last reply, zero if none.
@@ -268,7 +277,15 @@ func (c *coordinator) sessionModel(ctx context.Context, sessionID string, pin bo
 		c.sessionModelsMu.Lock()
 		_, explicit := c.sessionModels[sessionID]
 		_, implicit := c.sessionImplicitPins[sessionID]
-		if !explicit && !implicit {
+		switch {
+		case explicit:
+			// An explicit pin is newer intent and outranks this write.
+		case lane == laneLastReply:
+			// Refresh, don't just fill: the transcript is newer truth
+			// than any earlier materialization, and the pin must hold
+			// the latest reply selection for the catalog-removal edge.
+			c.setSessionImplicitPinLocked(sessionID, sel)
+		case !implicit:
 			c.setSessionImplicitPinLocked(sessionID, sel)
 		}
 		c.sessionModelsMu.Unlock()
