@@ -2460,7 +2460,10 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall) (resu
 			call.softWindowRetried = true
 			// The continuation is a new message, not the report.
 			call.Report = nil
-			a.messageQueue.Set(call.SessionID, append(existing, call))
+			// The continuation completes a request that started before
+			// everything already queued — it is not a new prompt ordered
+			// behind them — so it goes to the front.
+			a.messageQueue.Set(call.SessionID, append([]SessionAgentCall{call}, existing...))
 			continued = true
 		}
 	}

@@ -250,9 +250,17 @@ func (s *service) Delete(ctx context.Context, id string) error {
 	for _, sessionID := range ids {
 		s.clearEstimatedUsageState(sessionID)
 	}
-	// Only the requested session is announced, as before; its child
-	// sessions are only ever reached through it.
+	// Every removed session is announced — the coordinator's deletion
+	// watcher is what drops per-session runtime state (model pins,
+	// queues, bookkeeping), and descendants need that cleanup just as
+	// much as the requested parent. Descendant events carry a minimal
+	// session with only the ID; consumers key on it.
 	s.Publish(pubsub.DeletedEvent, session)
+	for _, sessionID := range ids {
+		if sessionID != session.ID {
+			s.Publish(pubsub.DeletedEvent, Session{ID: sessionID})
+		}
+	}
 	event.SessionDeleted()
 	return nil
 }

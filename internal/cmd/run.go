@@ -279,6 +279,19 @@ func useCoderAgent(ctx context.Context, c *client.Client, workspaceID string) (f
 	return func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
+		// Restore only if the agent is still in the coder state this
+		// run installed. The server shares one agent across clients —
+		// if an interactive user (or another run) deliberately switched
+		// away from coder meanwhile, blindly forcing plan would stomp
+		// that choice.
+		info, err := c.GetAgentInfo(ctx, workspaceID)
+		if err != nil {
+			slog.Warn("Failed to check the project's mode before restoring it", "error", err)
+			return
+		}
+		if info.MainAgent != config.AgentCoder {
+			return
+		}
 		if err := c.SetMainAgent(ctx, workspaceID, config.AgentPlan); err != nil {
 			slog.Warn("Failed to switch the project back to plan mode", "error", err)
 		}
