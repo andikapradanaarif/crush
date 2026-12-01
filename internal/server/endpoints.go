@@ -343,6 +343,16 @@ func (c *controllerV1) endpoints() []apigen.Endpoint {
 			Fails(400, 404, 500).
 			Handle(c.handlePostWorkspaceSessionPermissionsSkip),
 
+		apigen.Post("/v1/workspaces/{id}/agent/sessions/{sid}/model").
+			Summary("Pin session model ephemerally").
+			Description("Pins the session to a model selection in memory only — per-process intent such as the CLI's --model flag. Outranks the persisted override for the life of the process; writes no durable state. Applies to the next run in the session.").
+			Tags("agent").
+			PathParam("id", "Workspace ID").
+			PathParam("sid", "Session ID").
+			Accepts(proto.AgentSetSessionModelRequest{}).
+			Fails(400, 404, 500).
+			Handle(c.handlePostWorkspaceAgentSessionModel),
+
 		apigen.Post("/v1/workspaces/{id}/sessions/{sid}/model").
 			Summary("Set session model override").
 			Description("Sets or clears the session's large-model override. A null model clears the override so the session follows the shared config selection. Applies to the next run in the session; writes no global config.").

@@ -759,7 +759,10 @@ func pinSessionToDefault(ctx context.Context, c *client.Client, wsID, sessionID 
 		return fmt.Errorf("failed to get config: %w", err)
 	}
 	sel := cfg.Models[config.SelectedModelTypeLarge]
-	if err := c.SetSessionModel(ctx, wsID, sessionID, &sel); err != nil {
+	// The ephemeral pin lane, not the persisted override endpoint:
+	// --model is per-process intent and must neither rewrite nor
+	// outlive the session's durable state.
+	if err := c.PinSessionModel(ctx, wsID, sessionID, sel); err != nil {
 		return fmt.Errorf("failed to set session model: %w", err)
 	}
 	return nil
@@ -788,7 +791,9 @@ func overrideReasoningEffort(ctx context.Context, c *client.Client, wsID, sessio
 		"provider", selected.Provider,
 		"model", selected.Model,
 		"reasoning_effort", reasoningEffort)
-	return c.SetSessionModel(ctx, wsID, sessionID, &selected)
+	// Ephemeral like --model: the flag is this run's intent, not a
+	// durable override.
+	return c.PinSessionModel(ctx, wsID, sessionID, selected)
 }
 
 type modelMatch struct {

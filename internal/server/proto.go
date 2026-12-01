@@ -997,6 +997,27 @@ func (c *controllerV1) handleGetWorkspaceSessionPermissionsSkip(w http.ResponseW
 	jsonEncode(w, proto.PermissionSkipRequest{Skip: &skip})
 }
 
+// handlePostWorkspaceAgentSessionModel pins a session to a model
+// ephemerally — the in-memory explicit lane, nothing persisted. This
+// serves per-process intent like the CLI's --model flag; durable
+// picker writes go to the session-model override endpoint instead.
+func (c *controllerV1) handlePostWorkspaceAgentSessionModel(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	sid := r.PathValue("sid")
+
+	var req proto.AgentSetSessionModelRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		c.server.logError(r, "Failed to decode request", "error", err)
+		jsonError(w, http.StatusBadRequest, "failed to decode request")
+		return
+	}
+
+	if err := c.backend.PinSessionModel(r.Context(), id, sid, req.Model); err != nil {
+		c.handleError(w, r, err)
+		return
+	}
+}
+
 // handlePostWorkspaceSessionModel sets or clears a session's
 // large-model override. A null model clears the override so the
 // session follows the shared config selection; the change applies to

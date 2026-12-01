@@ -1060,6 +1060,22 @@ func (c *Client) GetSessionPermissionsSkip(ctx context.Context, id, sid string) 
 	return skip.Skip != nil && *skip.Skip, nil
 }
 
+// PinSessionModel pins a session to a model selection ephemerally —
+// in-memory only, nothing persisted. Per-process intent such as the
+// CLI's --model/--reasoning-effort flags uses this lane; it outranks
+// the persisted override for the life of the server process.
+func (c *Client) PinSessionModel(ctx context.Context, id, sid string, model config.SelectedModel) error {
+	rsp, err := c.post(ctx, fmt.Sprintf("/workspaces/%s/agent/sessions/%s/model", id, sid), nil, jsonBody(proto.AgentSetSessionModelRequest{Model: model}), http.Header{"Content-Type": []string{"application/json"}})
+	if err != nil {
+		return fmt.Errorf("failed to pin session model: %w", err)
+	}
+	defer rsp.Body.Close()
+	if rsp.StatusCode != http.StatusOK {
+		return fmt.Errorf("failed to pin session model: status code %d", rsp.StatusCode)
+	}
+	return nil
+}
+
 // SetSessionModel sets or clears a session's large-model override. A
 // nil model clears the override so the session follows the shared
 // config selection. The change applies to the next run in that

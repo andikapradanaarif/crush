@@ -684,6 +684,13 @@ func (c *coordinator) watchSessionDeletions() {
 			c.modelOverrideGen[ev.Payload.ID]++
 			c.modelOverrideMu.Unlock()
 		}
+		// The pin lanes are keyed by session ID and never reused, so
+		// dropping them here keeps a long-lived server from leaking
+		// an entry per deleted session.
+		c.sessionModelsMu.Lock()
+		delete(c.sessionModels, ev.Payload.ID)
+		delete(c.sessionImplicitPins, ev.Payload.ID)
+		c.sessionModelsMu.Unlock()
 		if c.edgeStats != nil {
 			c.edgeStats.Del(ev.Payload.ID)
 		}

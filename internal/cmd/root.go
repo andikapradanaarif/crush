@@ -551,7 +551,11 @@ func setupLocalWorkspace(cmd *cobra.Command, store *config.ConfigStore) (workspa
 
 	appInstance, err := app.New(ctx, conn, store, skillsMgr)
 	if err != nil {
-		_ = conn.Close()
+		// Release through the pool, not conn.Close: closing the
+		// underlying handle directly leaves the pool entry at
+		// refcount 1, and a later in-process Connect for the same
+		// data directory would receive the closed connection.
+		_ = db.Release(cfg.Options.DataDirectory)
 		slog.Error("Failed to create app instance", "error", err)
 		return nil, nil, err
 	}

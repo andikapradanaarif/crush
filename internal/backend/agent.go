@@ -401,6 +401,33 @@ func (b *Backend) QueuedPromptsList(workspaceID, sessionID string) ([]string, er
 	return coord.QueuedPromptsList(sessionID), nil
 }
 
+// PinSessionModel pins a session to a model selection ephemerally —
+// the in-memory explicit lane only, nothing persisted on the session
+// row. This is the write path for per-process intent like the CLI's
+// --model/--reasoning-effort flags: it outranks even a persisted
+// override for the life of the server process and leaves no durable
+// state behind. The pin applies to the session's next turn; an
+// in-flight run keeps the model it started with.
+func (b *Backend) PinSessionModel(ctx context.Context, workspaceID, sessionID string, model config.SelectedModel) error {
+	ws, err := b.GetWorkspace(workspaceID)
+	if err != nil {
+		return err
+	}
+	if ws.AgentCoordinator == nil {
+		return ErrAgentNotInitialized
+	}
+	// Reject unknown sessions before touching the pin lane.
+	if _, err := ws.Sessions.Get(ctx, sessionID); err != nil {
+		return err
+	}
+	if err := ws.AgentCoordinator.SetSessionModel(ctx, sessionID, model); err != nil {
+		// A selection that fails to build is a bad request (unknown
+		// provider/model, unconfigured creds), not a server fault.
+		return fmt.Errorf("%w: %w", ErrInvalidModelSelection, err)
+	}
+	return nil
+}
+
 // SetSessionModel sets or clears a session's large-model override.
 // The selection persists on the session row — it survives workspace
 // process restarts — and is resolved lazily per run, so the override

@@ -47,6 +47,12 @@ type BackgroundShell struct {
 	StartedAt   time.Time
 	scope       JobScope
 
+	// seq is the monotonic creation sequence, the tie-breaker that
+	// keeps Jobs' oldest-first ordering deterministic when two shells
+	// share a StartedAt clock tick (common on Windows, where the
+	// timer granularity is coarse). Set once at construction.
+	seq uint64
+
 	// HeadBefore is HEAD stamped just before exec — the bash tool
 	// passes it to Start so the run recorded at completion
 	// attributes only the movement in [pre, post], leaving inter-run
@@ -139,7 +145,8 @@ func (m *BackgroundShellManager) Start(ctx context.Context, scope JobScope, work
 		return nil, fmt.Errorf("maximum number of running background jobs across all sessions (%d) reached. Please terminate or wait for some jobs to complete", total)
 	}
 
-	id := fmt.Sprintf("%03X", idCounter.Add(1))
+	seq := idCounter.Add(1)
+	id := fmt.Sprintf("%03X", seq)
 
 	shell := NewShell(&Options{
 		WorkingDir: workingDir,
@@ -151,6 +158,7 @@ func (m *BackgroundShellManager) Start(ctx context.Context, scope JobScope, work
 
 	bgShell := &BackgroundShell{
 		ID:          id,
+		seq:         seq,
 		Command:     command,
 		Description: description,
 		WorkingDir:  workingDir,
@@ -308,7 +316,10 @@ func (m *BackgroundShellManager) Jobs(scope JobScope) []*BackgroundShell {
 		}
 	}
 	slices.SortFunc(jobs, func(a, b *BackgroundShell) int {
-		return a.StartedAt.Compare(b.StartedAt)
+		if c := a.StartedAt.Compare(b.StartedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.seq, b.seq)
 	})
 	return jobs
 }
