@@ -527,7 +527,14 @@ func TestBackgroundShellManager_Scoped(t *testing.T) {
 	_, ok = manager.Lookup(mine, foreground.ID)
 	require.False(t, ok, "a foreground shell is not reachable by ID")
 
-	require.Equal(t, []*BackgroundShell{running, finished}, manager.Jobs(mine))
+	// Identity, not deep equality: require.Equal reflectively walks
+	// the live structs — mutex-guarded report state and, transitively,
+	// the turtle interpreter's internals — while the sleep is still
+	// running, which is a data race under the detector.
+	gotJobs := manager.Jobs(mine)
+	require.Len(t, gotJobs, 2)
+	require.Same(t, running, gotJobs[0])
+	require.Same(t, finished, gotJobs[1])
 	require.Equal(t, 1, manager.Running(mine))
 	require.Equal(t, 1, manager.Running(theirs))
 }
