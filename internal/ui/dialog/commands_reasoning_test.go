@@ -59,9 +59,9 @@ func newReasoningTestCommands(t *testing.T, cfg *config.Config, sessionModel *co
 // TestReasoningEffortCommandGatesOnSessionOverride pins the
 // session-aware gate: the palette entry follows the session's
 // effective model, not the configured slot — so a session pinned to
-// a reasoning model gets the command on a plain shared model, and a
+// a reasoning model gets the command on a plain shared model, a
 // session pinned to a plain model loses it on a reasoning shared
-// model.
+// model, and a session whose model is not yet probed offers nothing.
 func TestReasoningEffortCommandGatesOnSessionOverride(t *testing.T) {
 	t.Parallel()
 
@@ -70,8 +70,23 @@ func TestReasoningEffortCommandGatesOnSessionOverride(t *testing.T) {
 		cfg := reasoningTestConfig(config.SelectedModelTypeLarge, config.SelectedModel{
 			Provider: "test", Model: "reasoning-model",
 		})
-		cmds := newReasoningTestCommands(t, cfg, nil)
+		// A session without an override resolves to the configured
+		// model — the probe reports it as the effective selection.
+		effective := &config.SelectedModel{Provider: "test", Model: "reasoning-model"}
+		cmds := newReasoningTestCommands(t, cfg, effective)
 		require.NotNil(t, findReasoningEffortCommand(cmds.defaultCommands()))
+	})
+
+	t.Run("unknown session model hides command", func(t *testing.T) {
+		t.Parallel()
+		cfg := reasoningTestConfig(config.SelectedModelTypeLarge, config.SelectedModel{
+			Provider: "test", Model: "reasoning-model",
+		})
+		// Nil with a session means the effective model has not been
+		// probed yet — the command stays hidden rather than gating
+		// on a model the session may not run.
+		cmds := newReasoningTestCommands(t, cfg, nil)
+		require.Nil(t, findReasoningEffortCommand(cmds.defaultCommands()))
 	})
 
 	t.Run("override to reasoning model shows command on plain shared model", func(t *testing.T) {

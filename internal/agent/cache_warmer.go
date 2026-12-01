@@ -47,13 +47,18 @@ type cacheWarmer struct {
 	warmEvery       time.Duration
 	maxPerRun       int
 
+	// onUsage, when set, receives the warm response's usage so the
+	// session ledger sees the cost of the warm — the ledger's contract
+	// is every model invocation, and a warm is a real billable call.
+	onUsage func(fantasy.Usage)
+
 	mu       sync.Mutex
 	lastWarm time.Time
 }
 
 // newCacheWarmer returns nil when warmEvery is zero, which means cache
 // warming is off.
-func newCacheWarmer(model Model, messages []fantasy.Message, tools []fantasy.AgentTool, providerOptions fantasy.ProviderOptions, headers map[string]string, warmEvery time.Duration) *cacheWarmer {
+func newCacheWarmer(model Model, messages []fantasy.Message, tools []fantasy.AgentTool, providerOptions fantasy.ProviderOptions, headers map[string]string, warmEvery time.Duration, onUsage func(fantasy.Usage)) *cacheWarmer {
 	if warmEvery <= 0 || len(messages) == 0 {
 		return nil
 	}
@@ -77,6 +82,7 @@ func newCacheWarmer(model Model, messages []fantasy.Message, tools []fantasy.Age
 		messages:        cloneFantasyMessages(messages),
 		tools:           warmTools,
 		providerOptions: providerOptions,
+		onUsage:         onUsage,
 		userAgent:       userAgent,
 		headers:         headers,
 		maxOutputTokens: maxOutputTokens,
@@ -193,7 +199,7 @@ func (w *cacheWarmer) warm(ctx context.Context) bool {
 	}
 	// Temperature is intentionally omitted: a fixed value is rejected by
 	// Bedrock/Anthropic when thinking or adaptive reasoning is enabled.
-	_, err := w.model.Generate(ctx, fantasy.Call{
+	resp, err := w.model.Generate(ctx, fantasy.Call{
 		Prompt:          append(fantasy.Prompt{}, w.messages...),
 		Tools:           w.tools,
 		MaxOutputTokens: &maxOutputTokens,
@@ -203,6 +209,8 @@ func (w *cacheWarmer) warm(ctx context.Context) bool {
 	})
 	if err != nil {
 		slog.Debug("Failed to warm provider cache", "error", err)
+	} else if w.onUsage != nil {
+		w.onUsage(resp.Usage)
 	}
 	return true
 }

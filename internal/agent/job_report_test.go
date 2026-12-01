@@ -59,8 +59,12 @@ func TestJobReport(t *testing.T) {
 func TestReportJobRecordsRunOnce(t *testing.T) {
 	t.Parallel()
 
-	conn, err := db.Connect(t.Context(), t.TempDir())
+	dataDir := t.TempDir()
+	conn, err := db.Connect(t.Context(), dataDir)
 	require.NoError(t, err)
+	// Release through the pool — an unpaired Connect holds the db file
+	// open and the TempDir cleanup cannot unlink it on Windows (#253).
+	t.Cleanup(func() { _ = db.Release(dataDir) })
 	q := db.New(conn)
 	sessions := session.NewService(q, conn)
 	workingDir := t.TempDir()

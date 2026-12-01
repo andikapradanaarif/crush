@@ -1897,7 +1897,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall) (resu
 			}
 			prepared.Tools = wrapToolsWithCacheWarmer(
 				prepared.Tools,
-				newCacheWarmer(largeModel, prepared.Messages, prepared.Tools, call.ProviderOptions, sessionHeaders(call.SessionID), cacheWarmEvery),
+				newCacheWarmer(largeModel, prepared.Messages, prepared.Tools, call.ProviderOptions, sessionHeaders(call.SessionID, largeModel.SessionAffinityHeader), cacheWarmEvery, a.recordWarmUsage(call.SessionID)),
 			)
 
 			// The window cap is checked on the final wire-bound list —

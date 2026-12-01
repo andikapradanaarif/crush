@@ -488,16 +488,25 @@ func (c *Commands) defaultCommands() []*CommandItem {
 		// Reasoning effort writes the session's model override, so it
 		// gates on the session's effective model — an override pinned
 		// to a reasoning model gets the command even when the shared
-		// model can't reason (and vice versa).
+		// model can't reason (and vice versa). With a session whose
+		// effective model is not yet known, the command stays hidden
+		// rather than gating on a model the session may not run.
 		effortModel := cfg.Models[agentCfg.Model]
-		if c.sessionModel != nil {
-			effortModel = *c.sessionModel
+		effortKnown := true
+		if c.hasSession {
+			if c.sessionModel == nil {
+				effortKnown = false
+			} else {
+				effortModel = *c.sessionModel
+			}
 		}
-		if m := cfg.GetModel(effortModel.Provider, effortModel.Model); m != nil &&
-			m.CanReason() && len(m.ReasoningEffortLevels()) > 0 {
-			commands = append(commands, NewCommandItem(c.com.Styles, "select_reasoning_effort", "Select Reasoning Effort", "", ActionOpenDialog{
-				DialogID: ReasoningID,
-			}))
+		if effortKnown {
+			if m := cfg.GetModel(effortModel.Provider, effortModel.Model); m != nil &&
+				m.CanReason() && len(m.ReasoningEffortLevels()) > 0 {
+				commands = append(commands, NewCommandItem(c.com.Styles, "select_reasoning_effort", "Select Reasoning Effort", "", ActionOpenDialog{
+					DialogID: ReasoningID,
+				}))
+			}
 		}
 	}
 

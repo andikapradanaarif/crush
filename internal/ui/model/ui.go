@@ -1035,6 +1035,11 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if cmd := m.handlePlanHandoff(msg.Payload); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
+	case reasoningModelResolvedMsg:
+		if cmd := m.openReasoningDialogResolved(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
 	case busyStateMsg:
 		cmds = append(cmds, m.applyBusyState(msg)...)
 	case promptQueueMsg:
@@ -2887,35 +2892,52 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 
 		if m.session != nil {
 			// Session-scoped write: the effort pins on the session's
-			// model override — applies to the next run, so it is safe
-			// while the agent is busy.
+			// effective model — resolved inside the command, off the
+			// Update goroutine, where probing is legal and the result
+			// is as fresh as the write itself. Applies to the next
+			// run, so it is safe while the agent is busy.
 			configured := cfg.Models[agentCfg.Model]
-			// The effort pins on the session's effective model —
-			// the memoized probe, same resolution the dialog offered
-			// levels for — so choosing an effort never moves the
-			// session off the model it actually runs on.
-			sel := m.effectiveCoderModel(cfg)
-			sel.ReasoningEffort = msg.Effort
+			hadOverride := m.session.ModelOverride != nil
+			override := common.SessionModelOverride(m.session)
 			sessionID := m.session.ID
-			sameAsConfigured := sel.Provider == configured.Provider && sel.Model == configured.Model
-			if m.session.ModelOverride == nil && sameAsConfigured && sel.ReasoningEffort == configured.ReasoningEffort {
-				// Already resolves to this effort — persisting would
-				// only pin the configured model for no effect.
-				effort := common.FormatReasoningEffort(msg.Effort)
-				cmds = append(cmds, func() tea.Msg {
-					return util.NewInfoMsg("Reasoning effort is already " + effort)
-				})
-			} else {
-				cmds = append(cmds, func() tea.Msg {
-					if err := m.com.Workspace.SetSessionModel(context.TODO(), sessionID, &sel); err != nil {
-						return util.ReportError(err)()
+			ws := m.com.Workspace
+			effort := msg.Effort
+			cmds = append(cmds, func() tea.Msg {
+				sel := configured
+				resolved := false
+				if ws != nil {
+					if _, em := ws.AgentSessionStatus(sessionID); em.ModelCfg.Model != "" {
+						sel = em.ModelCfg
+						resolved = true
 					}
-					if msg.Effort == "" {
-						return util.NewInfoMsg("Reasoning effort reset to model default for this session")
+				}
+				if !resolved {
+					if override != nil {
+						sel = *override
+					} else {
+						// Neither probe nor override can say which
+						// model the session runs — writing would pin
+						// the configured default, possibly moving a
+						// sticky session off its model.
+						return util.ReportError(errors.New("could not resolve the session's model; try again"))()
 					}
-					return util.NewInfoMsg("Reasoning effort set to " + common.FormatReasoningEffort(msg.Effort) + " for this session")
-				})
-			}
+				}
+				sel.ReasoningEffort = effort
+				sameAsConfigured := sel.Provider == configured.Provider && sel.Model == configured.Model
+				if !hadOverride && sameAsConfigured && sel.ReasoningEffort == configured.ReasoningEffort {
+					// Already resolves to this effort — persisting
+					// would only pin the configured model for no
+					// effect.
+					return util.NewInfoMsg("Reasoning effort is already " + common.FormatReasoningEffort(effort))
+				}
+				if err := ws.SetSessionModel(context.TODO(), sessionID, &sel); err != nil {
+					return util.ReportError(err)()
+				}
+				if effort == "" {
+					return util.NewInfoMsg("Reasoning effort reset to model default for this session")
+				}
+				return util.NewInfoMsg("Reasoning effort set to " + common.FormatReasoningEffort(effort) + " for this session")
+			})
 			m.dialog.CloseDialog(dialog.ReasoningID)
 			break
 		}
@@ -6242,46 +6264,107 @@ func (m *UI) effectiveCoderModelPtr() *config.SelectedModel {
 	if m.session == nil {
 		return nil
 	}
-	sel := m.effectiveCoderModel(m.com.Config())
+	sel, known := m.effectiveCoderModel(m.com.Config())
+	if !known {
+		// An unknown session model must not gate the command on the
+		// configured slot either — the palette stays silent until the
+		// probe lands rather than offering a write that could pin the
+		// wrong model.
+		return nil
+	}
 	return &sel
 }
 
-// effectiveCoderModel returns the session's resolved effective model
-// selection from the memoized workspace probe — the busy refresh already
-// fetches AgentSessionStatus off the Update goroutine, and probing here
-// would block it. Falls back to the persisted override or the configured
-// slot when no probe has landed; the configured slot when there is no
-// session.
-func (m *UI) effectiveCoderModel(cfg *config.Config) config.SelectedModel {
+// effectiveCoderModel reads the session's effective model selection off
+// the memoized busy probe, without IO. The probe is only trusted when it
+// was taken for the current session — after a switch it still describes
+// the previous session until the refresh lands, and pinning that model
+// would silently move the session. known is false in that window (and
+// whenever the probe could not resolve a model), in which case callers
+// must not offer or apply a session-scoped choice.
+func (m *UI) effectiveCoderModel(cfg *config.Config) (sel config.SelectedModel, known bool) {
 	configured := cfg.Models[cfg.Agents[config.AgentCoder].Model]
 	if m.session == nil {
-		return configured
+		return configured, true
 	}
-	if em := m.agentModel.ModelCfg; em.Model != "" {
-		return em
+	if m.probedSession == m.session.ID {
+		if em := m.agentModel.ModelCfg; em.Model != "" {
+			return em, true
+		}
 	}
-	if override := common.SessionModelOverride(m.session); override != nil {
-		return *override
-	}
-	return configured
+	return config.SelectedModel{}, false
 }
 
-// openReasoningDialog opens the reasoning effort dialog.
+// openReasoningDialog opens the reasoning effort dialog. The dialog's
+// levels depend on the session's effective model, so for a session the
+// open is asynchronous: the probe runs off the Update goroutine and the
+// dialog is built when reasoningModelResolvedMsg lands. Without a
+// session the configured slot is authoritative and the dialog opens
+// immediately.
 func (m *UI) openReasoningDialog() tea.Cmd {
 	if m.dialog.ContainsDialog(dialog.ReasoningID) {
 		m.dialog.BringToFront(dialog.ReasoningID)
 		return nil
 	}
 
-	var sessionID string
-	if m.session != nil {
-		sessionID = m.session.ID
+	if m.session == nil {
+		reasoningDialog, err := dialog.NewReasoning(m.com, "", nil, m.com.Config().Models[m.com.Config().Agents[config.AgentCoder].Model])
+		if err != nil {
+			return util.ReportError(err)
+		}
+		m.dialog.OpenDialog(reasoningDialog)
+		return nil
 	}
-	reasoningDialog, err := dialog.NewReasoning(m.com, sessionID, common.SessionModelOverride(m.session), m.effectiveCoderModel(m.com.Config()))
+
+	sessionID := m.session.ID
+	ws := m.com.Workspace
+	return func() tea.Msg {
+		// Off the Update goroutine, so a synchronous probe is legal —
+		// and fresher than any memoized value: the levels offered are
+		// the session's model as of the open.
+		var effective config.SelectedModel
+		if ws != nil {
+			if _, em := ws.AgentSessionStatus(sessionID); em.ModelCfg.Model != "" {
+				effective = em.ModelCfg
+			}
+		}
+		return reasoningModelResolvedMsg{forSession: sessionID, effective: effective}
+	}
+}
+
+// reasoningModelResolvedMsg carries the off-thread effective-model probe
+// that opens the reasoning effort dialog.
+type reasoningModelResolvedMsg struct {
+	forSession string
+	effective  config.SelectedModel
+}
+
+// openReasoningDialogResolved builds and opens the dialog once its
+// effective-model probe lands. A stale probe — the user switched
+// sessions while it was in flight — is dropped.
+func (m *UI) openReasoningDialogResolved(msg reasoningModelResolvedMsg) tea.Cmd {
+	if m.session == nil || msg.forSession != m.session.ID {
+		return nil
+	}
+	if m.dialog.ContainsDialog(dialog.ReasoningID) {
+		return nil
+	}
+	effective := msg.effective
+	if effective.Model == "" {
+		// The probe could not resolve the session's model. The
+		// override row is the only other session-specific evidence;
+		// without it, opening on the configured default could offer
+		// levels for a model the session does not run.
+		if override := common.SessionModelOverride(m.session); override != nil {
+			effective = *override
+		} else {
+			return util.ReportError(errors.New("could not resolve the session's model; try again"))
+		}
+	}
+	reasoningDialog, err := dialog.NewReasoning(m.com, msg.forSession, common.SessionModelOverride(m.session), effective)
 	if err != nil {
 		return util.ReportError(err)
 	}
-
 	m.dialog.OpenDialog(reasoningDialog)
 	return nil
 }
