@@ -11,7 +11,9 @@ import (
 	"net/url"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
+	"text/template"
 	"time"
 
 	"charm.land/catwalk/v3/pkg/catwalk"
@@ -109,6 +111,24 @@ type ProviderConfig struct {
 	APIKeyTemplate string `json:"-"`
 	// OAuthToken for providers that use OAuth2 authentication.
 	OAuthToken *oauth.Token `json:"oauth,omitempty" jsonschema:"description=OAuth2 token for authentication with the provider"`
+	// Auth describes an OAuth flow for a provider that Crush does not
+	// ship, so signing in needs no code: declare the issuer and client,
+	// then run crush login. Absent means the provider authenticates with
+	// APIKey alone, which is how every custom provider always has.
+	Auth *oauth.AuthSpec `json:"auth,omitempty" jsonschema:"description=OAuth configuration that lets crush login authenticate this provider"`
+	// Usage declares an endpoint that reports the quota left on a
+	// subscription plan, so a plugin can surface remaining allowance with no
+	// Crush code. See [oauth.UsageSpec].
+	Usage *oauth.UsageSpec `json:"usage,omitempty" jsonschema:"description=Endpoint that reports the quota remaining on this provider's plan"`
+	// Gateway rewrites the provider's traffic through jq programs a plugin
+	// declares, which is how a provider whose wire format differs from what
+	// its SDK speaks is added from configuration. See [oauth.GatewaySpec].
+	Gateway *oauth.GatewaySpec `json:"gateway,omitempty" jsonschema:"description=jq programs rewriting requests and responses to the provider's wire format"`
+	// Catalog reads the provider's own model listing at load time through a
+	// jq program a plugin declares, which is how a provider whose catalog
+	// names fields Crush has never seen still reports context windows and
+	// capability lists. See [oauth.CatalogSpec].
+	Catalog *oauth.CatalogSpec `json:"catalog,omitempty" jsonschema:"description=Endpoint and jq program that read the provider's model catalog"`
 	// Marks the provider as disabled.
 	Disable bool `json:"disable,omitempty" jsonschema:"description=Whether this provider is disabled,default=false"`
 
@@ -191,6 +211,12 @@ func (c *ProviderConfig) HasAPIKey(resolver VariableResolver) bool {
 	}
 	v, err := resolver.ResolveValue(c.APIKey)
 	return err == nil && v != ""
+}
+
+// UsesOAuth reports whether the provider signs in through an OAuth flow
+// declared in its config rather than a static API key.
+func (c *ProviderConfig) UsesOAuth() bool {
+	return c != nil && c.Auth.IsOAuth()
 }
 
 type MCPType string
@@ -1179,6 +1205,114 @@ func (t ToolGlob) GetTimeout() time.Duration {
 // the type because it owns the event list it is validated against.
 type HookConfig = hooks.HookConfig
 
+// CustomToolConfig declares an agent tool whose implementation is a shell
+// command, which is how a plugin adds a tool without a Crush release. The
+// command runs in the embedded shell with the call's JSON input on stdin.
+type CustomToolConfig struct {
+	// Description tells the model what the tool does and when to use it.
+	Description string `json:"description" jsonschema:"required,description=What the tool does, shown to the model"`
+	// Command is the shell source run on every call, unless the chosen
+	// action has its own.
+	Command string `json:"command,omitempty" jsonschema:"description=Shell command run when the agent calls the tool; declared parameters arrive as shell variables and the JSON input on stdin"`
+	// Schema is a full JSON Schema object for the input. Mutually exclusive
+	// with Params.
+	Schema map[string]any `json:"schema,omitempty" jsonschema:"description=JSON Schema object describing the tool input"`
+	// Params is shorthand for string parameters: name to description.
+	Params map[string]string `json:"params,omitempty" jsonschema:"description=String parameters by name, mapped to their descriptions"`
+	// Required lists the parameters the model must supply.
+	Required []string `json:"required,omitempty" jsonschema:"description=Names of required parameters"`
+	// Timeout in seconds. Default 60.
+	Timeout int `json:"timeout,omitempty" jsonschema:"description=Timeout in seconds for one call,default=60"`
+	// Env is extra environment for the command.
+	Env map[string]string `json:"env,omitempty" jsonschema:"description=Extra environment variables for the command"`
+	// Disabled hides the tool from every agent.
+	Disabled bool `json:"disabled,omitempty" jsonschema:"description=Hide the tool from agents"`
+	// SkipPermission runs calls without asking. Plugins are trusted code
+	// already, so this grants nothing a plugin could not do at load.
+	SkipPermission bool `json:"skip_permission,omitempty" jsonschema:"description=Run calls without a permission prompt"`
+	// Title and Summary are templates for how a call is shown in the chat,
+	// filled from its parameters. See CustomToolTemplate.
+	Title   string `json:"title,omitempty" jsonschema:"description=Template for the name a call is shown with"`
+	Summary string `json:"summary,omitempty" jsonschema:"description=Template for the one-line description a call is shown with"`
+	// Actions splits one tool into named operations the model picks with
+	// an "action" parameter. Params and Required on the tool are shared by
+	// every action.
+	Actions map[string]CustomToolAction `json:"actions,omitempty" jsonschema:"description=Named operations of the tool, chosen with the action parameter"`
+	// Source is the script that declared the command, recorded at load.
+	Source string `json:"source,omitempty" jsonschema:"-"`
+}
+
+// CustomToolAction is one operation of a custom tool with actions.
+type CustomToolAction struct {
+	// Description tells the model what the action does.
+	Description string `json:"description" jsonschema:"required,description=What the action does, shown to the model"`
+	// Command overrides the tool's command for this action.
+	Command string `json:"command,omitempty" jsonschema:"description=Shell command for this action; defaults to the tool's command"`
+	// Params are string parameters only this action uses.
+	Params map[string]string `json:"params,omitempty" jsonschema:"description=String parameters of this action, mapped to their descriptions"`
+	// Required lists the parameters this action needs.
+	Required []string `json:"required,omitempty" jsonschema:"description=Parameters this action requires"`
+	// SkipPermission runs this action without asking.
+	SkipPermission bool `json:"skip_permission,omitempty" jsonschema:"description=Run this action without a permission prompt"`
+	// Title and Summary override the tool's display templates.
+	Title   string `json:"title,omitempty" jsonschema:"description=Template for the name a call is shown with"`
+	Summary string `json:"summary,omitempty" jsonschema:"description=Template for the one-line description a call is shown with"`
+}
+
+// customToolTemplateFuncs are the helpers display templates may use on top
+// of text/template's builtins (or, eq, if, ...).
+var customToolTemplateFuncs = template.FuncMap{
+	// plural renders "1 pull request" or "5 pull requests"; a count that is
+	// not a number falls back to the given default.
+	"plural": func(count any, fallback int, word string) string {
+		n, err := strconv.Atoi(fmt.Sprint(count))
+		if err != nil {
+			n = fallback
+		}
+		if n == 1 {
+			return "1 " + word
+		}
+		return fmt.Sprintf("%d %ss", n, word)
+	},
+	// truncate shortens text to n characters on one line, ending in an
+	// ellipsis when it cut something, for previews like a comment body.
+	"truncate": func(n int, text string) string {
+		runes := []rune(strings.Join(strings.Fields(text), " "))
+		if len(runes) <= n {
+			return string(runes)
+		}
+		return strings.TrimSpace(string(runes[:max(n-1, 0)])) + "…"
+	},
+}
+
+// CustomToolTemplate parses a Title or Summary. The template sees every
+// declared parameter as a string, empty when the call left it out, e.g.
+// `Last {{plural .limit 20 "pull request"}} ({{or .state "open"}})`.
+func CustomToolTemplate(text string) (*template.Template, error) {
+	return template.New("display").Funcs(customToolTemplateFuncs).Parse(text)
+}
+
+// TimeoutDuration returns the tool timeout, defaulting to 60s.
+func (t CustomToolConfig) TimeoutDuration() time.Duration {
+	if t.Timeout <= 0 {
+		return 60 * time.Second
+	}
+	return time.Duration(t.Timeout) * time.Second
+}
+
+// enabledCustomToolNames returns the names of the custom tools not disabled,
+// sorted so agent tool lists are stable.
+func (c *Config) enabledCustomToolNames() []string {
+	var names []string
+	for name, t := range c.CustomTools {
+		if !t.Disabled {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
 // VerifyConfig defines a deterministic check command run by the
 // verification gate before a run may report completion. The command's
 // exit code is the verdict — the model's interpretation of the output is
@@ -1237,6 +1371,7 @@ type Config struct {
 
 	Hooks map[string][]HookConfig `json:"hooks,omitempty" jsonschema:"description=User-defined shell commands that fire on hook events (e.g. PreToolUse)"`
 
+	CustomTools map[string]CustomToolConfig `json:"custom_tools,omitempty" jsonschema:"description=Agent tools backed by shell commands, usually declared by plugins"`
 	// Verify lists deterministic check commands the verification gate
 	// runs before a run may report completion. Commands declared here
 	// are implicitly user-approved: they run without the bash tool's
@@ -1288,6 +1423,9 @@ func (c *Config) ensureTUI() *TUIOptions {
 	return c.Options.TUI
 }
 
+// EnabledProviders returns the providers declared and not disabled. A
+// provider that declares an OAuth flow but has not signed in yet still
+// counts: its models belong in the picker, behind a sign-in prompt.
 func (c *Config) EnabledProviders() []ProviderConfig {
 	var enabled []ProviderConfig
 	for p := range c.Providers.Seq() {
@@ -1296,6 +1434,41 @@ func (c *Config) EnabledProviders() []ProviderConfig {
 		}
 	}
 	return enabled
+}
+
+// UsableProviders returns the providers that can serve a request right now:
+// enabled and holding a credential. A provider waiting on a sign-in is
+// excluded, because there is nothing to authenticate with and some SDKs
+// refuse to even construct a client for it, which would make every startup
+// fail before the sign-in could run.
+func (c *Config) UsableProviders() []ProviderConfig {
+	var usable []ProviderConfig
+	for p := range c.Providers.Seq() {
+		if p.Disable || p.NeedsSignIn() {
+			continue
+		}
+		usable = append(usable, p)
+	}
+	return usable
+}
+
+// NeedsSignIn reports whether the provider declares an OAuth flow and holds
+// neither a token nor a key: it is configured, but signing in is the only
+// path to serving a request.
+func (c *ProviderConfig) NeedsSignIn() bool {
+	return c != nil && c.UsesOAuth() && c.OAuthToken == nil && c.APIKey == ""
+}
+
+// HasUsableSelection reports whether the large model selection points at a
+// provider that can serve a request. It is false while the selected
+// provider waits on a sign-in, or when nothing is selected yet.
+func (c *Config) HasUsableSelection() bool {
+	large, ok := c.Models[SelectedModelTypeLarge]
+	if !ok || large.Provider == "" {
+		return false
+	}
+	pc, ok := c.Providers.Get(large.Provider)
+	return ok && !pc.NeedsSignIn()
 }
 
 // IsConfigured  return true if at least one provider is configured
@@ -1551,7 +1724,9 @@ func (c *Config) SetupAgents() {
 	if c.Options.DisableSubagents {
 		disabled = append(slices.Clone(disabled), subagentToolNames...)
 	}
-	allowedTools := resolveAllowedTools(allToolNames(), disabled)
+	// Custom tools join the coder's list only: the task and plan agents
+	// filter to fixed read-only sets, so they never see them.
+	allowedTools := resolveAllowedTools(append(allToolNames(), c.enabledCustomToolNames()...), disabled)
 
 	agents := map[string]Agent{
 		AgentCoder: {

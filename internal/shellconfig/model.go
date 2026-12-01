@@ -19,6 +19,7 @@ import (
 //	    [--price-output F] [--price-cache-create F]
 //	    [--price-cache-hit F] [--reasoning-effort low|medium|high]
 //	    [--reasoning-level LEVEL ...] [--max-attachments N]
+
 //	model remove <provider>/<id>   (alias: rm)
 //	model large [<provider>/<id>] [--think] [--reasoning-effort L]
 //	    [--max-tokens N] [--temperature F] [--top-p F] [--top-k N]
@@ -81,13 +82,11 @@ var modelAddFlags = []flagSpec{
 	{name: "--price-cache-create", jsonKey: "cache_create", child: "pricing", kind: flagFloat, op: opSetInChild},
 	{name: "--price-cache-hit", jsonKey: "cache_hit", child: "pricing", kind: flagFloat, op: opSetInChild},
 	{name: "--reasoning-effort", jsonKey: "default_effort_level", child: "reasoning", kind: flagString, op: opSetInChild},
-	// --reasoning-level is repeatable: each occurrence appends one
-	// accepted effort label. modelAdd translates them into
-	// reasoning.effort_levels, letting a custom model declare its own
-	// effort ceiling (e.g. xhigh/max) which effective-effort resolution
-	// then applies per model selection.
-	{name: "--reasoning-level", jsonKey: "reasoning_levels", kind: flagString, op: opAppend},
 	{name: "--max-attachments", jsonKey: "max_attachments", kind: flagInt, op: opSet},
+	// --reasoning-level lists the selectable effort tiers behind one model
+	// entry, which is how a family that sells one model per tier collapses
+	// into a single picker row.
+	{name: "--reasoning-level", jsonKey: "effort_levels", child: "reasoning", kind: flagString, op: opAppendEffortLevel},
 }
 
 func modelAdd(b *ConfigBuilder, args []string, stderr io.Writer) error {
@@ -119,21 +118,11 @@ func modelAdd(b *ConfigBuilder, args []string, stderr io.Writer) error {
 		childMap(model, "reasoning")["thinking"] = thinking
 	}
 
-	// Translate --reasoning-level strings into effort-level objects
-	// under the reasoning schema. Levels without an explicit --thinking
-	// imply toggleable thinking, matching how the load-time legacy
-	// migration treats declared levels.
-	if raw, ok := model["reasoning_levels"].([]any); ok {
-		delete(model, "reasoning_levels")
-		reasoning := childMap(model, "reasoning")
-		levels, _ := reasoning["effort_levels"].([]any)
-		for _, item := range raw {
-			if value, ok := item.(string); ok && value != "" {
-				levels = append(levels, map[string]any{"value": value})
-			}
-		}
-		if len(levels) > 0 {
-			reasoning["effort_levels"] = levels
+	// Levels declared without an explicit --thinking imply toggleable
+	// thinking, matching how the load-time legacy migration treats
+	// declared levels.
+	if reasoning, ok := model["reasoning"].(map[string]any); ok {
+		if levels, _ := reasoning["effort_levels"].([]any); len(levels) > 0 {
 			if _, declared := reasoning["thinking"]; !declared {
 				reasoning["thinking"] = "toggleable"
 			}
