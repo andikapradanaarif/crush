@@ -407,6 +407,11 @@ const gitProbeTimeout = 5 * time.Second
 func probeGit(ctx context.Context, dir string, env []string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, gitProbeTimeout)
 	defer cancel()
+	// codeql[go/command-injection] — false positive: every probeGit call
+	// site passes constant string literals (rev-parse/config/ls-files
+	// probes with fixed flags); no caller-controlled data reaches args,
+	// and the executable is the hard-coded "git". dir/env only control
+	// where and with what environment git runs, not what executes.
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	cmd.Env = env

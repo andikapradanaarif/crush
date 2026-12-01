@@ -177,7 +177,7 @@ func NewReplaceSymbolTool(
 			if filetracker != nil && sessionID != "" {
 				filetracker.RecordRead(ctx, sessionID, params.FilePath)
 			}
-			index.NotifyWritten(params.FilePath)
+			index.NotifyWritten(path)
 
 			var summary string
 			switch action {
