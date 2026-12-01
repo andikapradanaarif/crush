@@ -35,8 +35,10 @@ import (
 	"github.com/charmbracelet/crush/internal/discover"
 	"github.com/charmbracelet/crush/internal/event"
 	"github.com/charmbracelet/crush/internal/filetracker"
+	"github.com/charmbracelet/crush/internal/gateway"
 	"github.com/charmbracelet/crush/internal/history"
 	"github.com/charmbracelet/crush/internal/hooks"
+	"github.com/charmbracelet/crush/internal/httpx"
 	"github.com/charmbracelet/crush/internal/log"
 	"github.com/charmbracelet/crush/internal/lsp"
 	"github.com/charmbracelet/crush/internal/message"
@@ -362,6 +364,9 @@ type coordinator struct {
 	settleMu sync.Mutex
 
 	// Skills discovery results (session-start snapshot).
+	// skillsMgr holds the discovered skills and the physical skills roots
+	// pinned when the workspace loaded.
+	skillsMgr    *skills.Manager
 	allSkills    []*skills.Skill // Pre-filter: all discovered after dedup.
 	activeSkills []*skills.Skill // Post-filter: active skills only.
 	skillTracker *skills.Tracker
@@ -461,14 +466,13 @@ func NewCoordinator(ctx context.Context, opts CoordinatorOptions) (Coordinator, 
 	// backend.CreateWorkspace) and passed in via the manager. If no
 	// manager was provided (legacy callers), fall back to an in-line
 	// discovery so the coordinator still works.
-	var allSkills, activeSkills []*skills.Skill
-	if opts.Skills != nil {
-		allSkills = opts.Skills.AllSkills()
-		activeSkills = opts.Skills.ActiveSkills()
-	} else {
-		allSkills, activeSkills = discoverSkills(opts.Config)
+	skillsMgr := opts.Skills
+	if skillsMgr == nil {
+		skillsMgr = discoverSkills(opts.Config)
 	}
-	skillTracker := skills.NewTracker(activeSkills)
+	skillTracker := skills.NewTracker(skillsMgr.ActiveSkills())
+	allSkills := skillsMgr.AllSkills()
+	activeSkills := skillsMgr.ActiveSkills()
 
 	c := &coordinator{
 		cfg:                   opts.Config,
@@ -484,6 +488,7 @@ func NewCoordinator(ctx context.Context, opts CoordinatorOptions) (Coordinator, 
 		runComplete:           opts.RunComplete,
 		toolProgress:          opts.ToolProgress,
 		agents:                make(map[string]SessionAgent),
+		skillsMgr:             skillsMgr,
 		allSkills:             allSkills,
 		activeSkills:          activeSkills,
 		skillTracker:          skillTracker,
@@ -1041,7 +1046,7 @@ func (c *coordinator) run(ctx context.Context, accept *AcceptedRun, report *mess
 	}
 	beforeLoaded := c.skillTracker.LoadedNames()
 	result, originalErr := run()
-	logTurnSkillUsage(sessionID, prompt, c.activeSkills, c.skillTracker, beforeLoaded)
+	logTurnSkillUsage(sessionID, prompt, c.skillsMgr.ActiveSkills(), c.skillTracker, beforeLoaded)
 
 	c.askToSignInAgain(originalErr, model)
 
@@ -1845,7 +1850,7 @@ func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubA
 	}
 
 	if slices.Contains(allowed, tools.AgenticFetchToolName) {
-		agenticFetchTool, err := c.agenticFetchTool(ctx, nil)
+		agenticFetchTool, err := c.agenticFetchTool(ctx, nil, allowed)
 		if err != nil {
 			return nil, err
 		}
@@ -1870,6 +1875,7 @@ func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubA
 		allTools,
 		tools.NewBashTool(c.lspManager, c.permissions, c.cfg.WorkingDir(), c.cfg.Config().Options.DataDirectory, c.cfg.Config().Options.Attribution, modelID, c.cfg.Config().Options.GetMaxBackgroundJobs(), c.cfg.Config().Options.GetCoreutils(), c.cfg.Config().Permissions, jobs, c.cmdlog, c.toolProgress),
 		tools.NewCrushInfoTool(c.cfg, c.lspManager, c.allSkills, c.activeSkills, c.skillTracker),
+
 		tools.NewCrushLogsTool(logFile),
 		tools.NewJobOutputTool(c.cfg.Config().Options.DataDirectory, jobs, c.cmdlog, c.toolProgress),
 		tools.NewJobKillTool(jobs, c.cmdlog),
@@ -1878,14 +1884,12 @@ func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubA
 		tools.NewEditTool(c.permissions, c.history, c.filetracker, c.cfg.WorkingDir()),
 		tools.NewMultiEditTool(c.permissions, c.history, c.filetracker, c.cfg.WorkingDir()),
 		tools.NewFetchTool(c.permissions, c.cfg.WorkingDir(), nil),
-		tools.NewGlobTool(c.cfg.WorkingDir(), c.cfg.Config().Tools.Glob),
-		tools.NewGrepTool(c.cfg.WorkingDir(), c.cfg.Config().Tools.Grep),
 		tools.NewLsTool(c.permissions, c.cfg.WorkingDir(), c.cfg.Config().Tools.Ls),
 		tools.NewSourcegraphTool(nil),
 		tools.NewTodosTool(c.sessions, configuredCheckNames(c.cfg.Config()), c.cfg.WorkingDir()),
-		tools.NewViewTool(c.lspManager, c.permissions, c.filetracker, c.skillTracker, c.cfg.WorkingDir(), c.cfg.Config().Options.SkillsPaths...),
 		tools.NewWriteTool(c.permissions, c.history, c.filetracker, c.cfg.WorkingDir()),
 	)
+	allTools = append(allTools, c.readTools(c.cfg.WorkingDir(), true)...)
 
 	// Add notebook tools (recall + notebook_search) when notebook
 	// is enabled. These let the model retrieve compacted context
@@ -1919,13 +1923,13 @@ func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubA
 	allTools = append(
 		allTools,
 		tools.NewDiagnosticsTool(c.lspManager),
-		tools.NewReferencesTool(c.lspManager),
+		tools.NewReferencesTool(c.lspManager, c.cfg.WorkingDir()),
 		tools.NewLSPRestartTool(c.lspManager),
 		tools.NewSymbolsTool(c.lspManager),
-		tools.NewDefinitionTool(c.lspManager),
-		tools.NewCallHierarchyTool(c.lspManager),
-		tools.NewRenameTool(c.lspManager, c.permissions, c.history, c.filetracker),
-		tools.NewReplaceSymbolTool(c.lspManager, c.permissions, c.history, c.filetracker),
+		tools.NewDefinitionTool(c.lspManager, c.cfg.WorkingDir()),
+		tools.NewCallHierarchyTool(c.lspManager, c.cfg.WorkingDir()),
+		tools.NewRenameTool(c.lspManager, c.permissions, c.history, c.filetracker, c.cfg.WorkingDir()),
+		tools.NewReplaceSymbolTool(c.lspManager, c.permissions, c.history, c.filetracker, c.cfg.WorkingDir()),
 	)
 
 	if len(c.cfg.Config().MCP) > 0 {
@@ -1935,6 +1939,8 @@ func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubA
 			tools.NewReadMCPResourceTool(c.cfg, c.permissions),
 		)
 	}
+
+	allTools = append(allTools, tools.GetCustomTools(c.permissions, c.cfg, c.cfg.WorkingDir(), c.cfg.Config().Options.DataDirectory)...)
 
 	var filteredTools []fantasy.AgentTool
 	for _, tool := range allTools {
@@ -2022,6 +2028,20 @@ func partitionToolsForCacheStability(all []fantasy.AgentTool) []fantasy.AgentToo
 	return append(builtinTools, mcpTools...)
 }
 
+// readTools returns the glob, grep and view tools rooted at workingDir.
+// withSkills lets view read the configured skills too.
+func (c *coordinator) readTools(workingDir string, withSkills bool) []fantasy.AgentTool {
+	tracker, skillsPaths := (*skills.Tracker)(nil), []string(nil)
+	if withSkills {
+		tracker, skillsPaths = c.skillTracker, c.skillsMgr.ResolvedPaths()
+	}
+	return []fantasy.AgentTool{
+		tools.NewGlobTool(c.permissions, workingDir, c.cfg.Config().Tools.Glob),
+		tools.NewGrepTool(c.permissions, workingDir, c.cfg.Config().Tools.Grep),
+		tools.NewViewTool(c.lspManager, c.permissions, c.filetracker, tracker, workingDir, skillsPaths...),
+	}
+}
+
 // buildModelFromSelection builds the model for an explicit selection,
 // rather than one of the configured slots. Per-dispatch and session
 // model overrides go through here, so an override gets everything a
@@ -2087,9 +2107,10 @@ func (c *coordinator) hyperAPIKey() string {
 	return config.ResolveHyperAPIKey(c.cfg.Config())
 }
 
-func (c *coordinator) buildAnthropicProvider(baseURL, apiKey string, headers map[string]string, providerID string, isSubAgent bool) (fantasy.Provider, error) {
+func (c *coordinator) buildAnthropicProvider(baseURL, apiKey string, headers map[string]string, providerID string, isSubAgent bool, token *oauth.Token, gw *oauth.GatewaySpec) (fantasy.Provider, error) {
 	var opts []anthropic.Option
 	var httpClient *http.Client
+	var stripAPIKey bool
 
 	switch {
 	case providerID == string(catwalk.InferenceProviderCopilot):
@@ -2100,6 +2121,14 @@ func (c *coordinator) buildAnthropicProvider(baseURL, apiKey string, headers map
 		os.Setenv("ANTHROPIC_API_KEY", "")
 		headers["Authorization"] = "Bearer " + apiKey
 		httpClient = copilot.NewClient(isSubAgent, c.cfg.Config().Options.Debug)
+	case token != nil:
+		// A subscription login: the OAuth access token is the credential,
+		// carried as a bearer header, with no API key at all. Sending
+		// x-api-key too would make the API answer 401. Strip the header
+		// per client instead of mutating ANTHROPIC_API_KEY in the process
+		// environment, which would break the built-in Anthropic provider.
+		stripAPIKey = true
+		headers["Authorization"] = "Bearer " + token.AccessToken
 	case strings.HasPrefix(apiKey, "Bearer "):
 		// NOTE: Prevent the SDK from picking up the API key from env.
 		os.Setenv("ANTHROPIC_API_KEY", "")
@@ -2124,8 +2153,40 @@ func (c *coordinator) buildAnthropicProvider(baseURL, apiKey string, headers map
 	if httpClient == nil && c.cfg.Config().Options.Debug {
 		httpClient = log.NewHTTPClient()
 	}
+	if gw != nil {
+		gatewayToken := apiKey
+		if token != nil {
+			gatewayToken = token.AccessToken
+		}
+		adapter, err := gatewayTransport(gw, gatewayToken, c.cfg.Config().Options.Debug)
+		if err != nil {
+			return nil, fmt.Errorf("gateway adapter for provider %s: %w", providerID, err)
+		}
+		httpClient = &http.Client{Transport: adapter}
+	}
+	if stripAPIKey {
+		if httpClient == nil {
+			httpClient = &http.Client{}
+		}
+		httpClient.Transport = stripAPIKeyTransport{base: httpClient.Transport}
+	}
 	opts = append(opts, anthropic.WithHTTPClient(instrumentedHTTPClient(httpClient)))
+
 	return anthropic.New(opts...)
+}
+
+type stripAPIKeyTransport struct {
+	base http.RoundTripper
+}
+
+func (t stripAPIKeyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.Header.Del("X-Api-Key")
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(clone)
 }
 
 func (c *coordinator) buildOpenaiProvider(baseURL, apiKey string, headers map[string]string, token *oauth.Token, wireType catwalk.Type) (fantasy.Provider, error) {
@@ -2315,14 +2376,27 @@ func (c *coordinator) buildBedrockProvider(apiKey string, headers map[string]str
 	return bedrock.New(opts...)
 }
 
-func (c *coordinator) buildGoogleProvider(baseURL, apiKey string, headers map[string]string) (fantasy.Provider, error) {
+func (c *coordinator) buildGoogleProvider(baseURL, apiKey string, headers map[string]string, providerCfg config.ProviderConfig) (fantasy.Provider, error) {
 	opts := []google.Option{
 		google.WithBaseURL(baseURL),
 		google.WithGeminiAPIKey(apiKey),
 	}
+	var httpClient *http.Client
 	if c.cfg.Config().Options.Debug {
-		opts = append(opts, google.WithHTTPClient(instrumentedHTTPClient(log.NewHTTPClient())))
+		httpClient = log.NewHTTPClient()
 	}
+	if providerCfg.Gateway != nil {
+		token := apiKey
+		if providerCfg.OAuthToken != nil {
+			token = providerCfg.OAuthToken.AccessToken
+		}
+		adapter, err := gatewayTransport(providerCfg.Gateway, token, c.cfg.Config().Options.Debug)
+		if err != nil {
+			return nil, fmt.Errorf("gateway adapter for provider %s: %w", providerCfg.ID, err)
+		}
+		httpClient = &http.Client{Transport: adapter}
+	}
+	opts = append(opts, google.WithHTTPClient(instrumentedHTTPClient(httpClient)))
 	if len(headers) > 0 {
 		opts = append(opts, google.WithHeaders(headers))
 	}
@@ -2346,6 +2420,19 @@ func (c *coordinator) buildGoogleVertexProvider(headers map[string]string, optio
 	opts = append(opts, google.WithVertex(project, location))
 
 	return google.New(opts...)
+}
+
+// gatewayTransport puts the adapter under the SDK client so it sees the
+// requests the SDK built, on an HTTP/1.1 base when the gateway pins it.
+func gatewayTransport(gw *oauth.GatewaySpec, token string, debug bool) (*gateway.Adapter, error) {
+	base := http.DefaultTransport
+	if gw.HTTP1 {
+		base = httpx.HTTP1Transport()
+	}
+	if debug {
+		base = &log.HTTPRoundTripLogger{Transport: base}
+	}
+	return gateway.New(gw, token, base)
 }
 
 func (c *coordinator) isAnthropicThinking(model config.SelectedModel) bool {
@@ -2383,7 +2470,7 @@ func (c *coordinator) buildProvider(providerCfg config.ProviderConfig, model con
 	case string(catwalk.InferenceProviderVertexAI):
 		return c.buildGoogleVertexProvider(headers, providerCfg.ExtraParams)
 	case string(catwalk.InferenceProviderGemini):
-		return c.buildGoogleProvider(baseURL, apiKey, headers)
+		return c.buildGoogleProvider(baseURL, apiKey, headers, providerCfg)
 	case string(catwalk.InferenceProviderOpenRouter):
 		return c.buildOpenrouterProvider(baseURL, apiKey, headers)
 	case string(catwalk.InferenceProviderVercel):
@@ -2395,7 +2482,7 @@ func (c *coordinator) buildProvider(providerCfg config.ProviderConfig, model con
 		// prefix the chat completions and responses endpoints use.
 		if wireType == catwalk.TypeMessages {
 			baseURL = strings.TrimSuffix(baseURL, "/v1")
-			return c.buildAnthropicProvider(baseURL, apiKey, headers, providerCfg.ID, isSubAgent)
+			return c.buildAnthropicProvider(baseURL, apiKey, headers, providerCfg.ID, isSubAgent, nil, providerCfg.Gateway)
 		}
 		return c.buildOpenaiCompatProvider(baseURL, apiKey, headers, providerCfg.ExtraBody, providerCfg.ID, isSubAgent, wireType)
 	case string(catwalk.InferenceProviderOpenAI):
@@ -2415,7 +2502,14 @@ func (c *coordinator) buildProvider(providerCfg config.ProviderConfig, model con
 
 	switch wireType {
 	case catwalk.TypeMessages:
-		return c.buildAnthropicProvider(baseURL, apiKey, headers, providerCfg.ID, isSubAgent)
+		// A provider that declares its own OAuth flow authenticates with the
+		// login's bearer token rather than an API key; Claude Pro and Max
+		// subscriptions work this way.
+		var token *oauth.Token
+		if providerCfg.UsesOAuth() {
+			token = providerCfg.OAuthToken
+		}
+		return c.buildAnthropicProvider(baseURL, apiKey, headers, providerCfg.ID, isSubAgent, token, providerCfg.Gateway)
 	case catwalk.TypeResponses:
 		return c.buildOpenaiProvider(baseURL, apiKey, headers, providerCfg.OAuthToken, wireType)
 	case catwalk.TypeCompletions, catwalk.Type(hyper.Name):
@@ -3012,9 +3106,6 @@ type subAgentParams struct {
 	ToolCallID     string
 	Prompt         string
 	SessionTitle   string
-	// SessionSetup is an optional callback invoked after session creation
-	// but before agent execution, for custom session configuration.
-	SessionSetup func(sessionID string)
 	// SkipCostRollup leaves billing the parent to the caller. Detached
 	// subagents roll their cost up themselves after every run, including
 	// runs that fail or are stopped part-way.
@@ -3082,11 +3173,6 @@ func (c *coordinator) runSubAgent(ctx context.Context, params subAgentParams) (f
 	// automatic approval. crush run approves its own session that way, and
 	// nobody would be there to answer the subagent's prompts otherwise.
 	c.permissions.InheritAutoApproval(params.SessionID, session.ID)
-
-	// Call session setup function if provided
-	if params.SessionSetup != nil {
-		params.SessionSetup(session.ID)
-	}
 
 	call, err := c.subAgentCall(params.Agent, session.ID, params.Prompt)
 	if err != nil {
@@ -3185,7 +3271,7 @@ func (c *coordinator) updateParentSessionCost(ctx context.Context, childSessionI
 // NOT publish to the package-level broker — there are no subscribers in
 // that case, so doing so would be misleading without delivering the
 // snapshot anywhere useful.
-func discoverSkills(cfg *config.ConfigStore) (allSkills, activeSkills []*skills.Skill) {
+func discoverSkills(cfg *config.ConfigStore) *skills.Manager {
 	opts := cfg.Config().Options
 	var paths, disabled []string
 	if opts != nil {
@@ -3196,13 +3282,14 @@ func discoverSkills(cfg *config.ConfigStore) (allSkills, activeSkills []*skills.
 	if r := cfg.Resolver(); r != nil {
 		resolver = r.ResolveValue
 	}
-	allSkills, activeSkills, states := skills.DiscoverFromConfig(skills.DiscoveryConfig{
+	mgr := skills.NewManagerFromConfig(skills.DiscoveryConfig{
 		SkillsPaths:    paths,
 		DisabledSkills: disabled,
+		WorkingDir:     cfg.WorkingDir(),
 		Resolver:       resolver,
-	})
-	logDiscoveryStats(states, paths, allSkills, activeSkills, disabled)
-	return allSkills, activeSkills
+	}, config.ProjectBoundary(cfg.WorkingDir()))
+	logDiscoveryStats(mgr.States(), paths, mgr.AllSkills(), mgr.ActiveSkills(), disabled)
+	return mgr
 }
 
 // logTurnSkillUsage emits a per-turn diagnostic line showing which skills

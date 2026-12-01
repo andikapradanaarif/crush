@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -49,6 +48,7 @@ func NewWriteTool(
 	filetracker filetracker.Service,
 	workingDir string,
 ) fantasy.AgentTool {
+	root := fsext.NewRoot(workingDir)
 	return fantasy.NewAgentTool(
 		WriteToolName,
 		writeDescription,
@@ -99,17 +99,18 @@ func NewWriteTool(
 				strings.TrimPrefix(filePath, workingDir),
 			)
 
+			realPath, shown, scope := resolveForPermission(root, filePath)
 			p, err := permissions.Request(
 				ctx,
 				permission.CreatePermissionRequest{
 					SessionID:   sessionID,
-					Path:        fsext.PathOrPrefix(filePath, workingDir),
+					Path:        scope,
 					ToolCallID:  call.ID,
 					ToolName:    WriteToolName,
 					Action:      "write",
-					Description: fmt.Sprintf("Create file %s", filePath),
+					Description: fmt.Sprintf("Create file %s", shown),
 					Params: WritePermissionsParams{
-						FilePath:   filePath,
+						FilePath:   shown,
 						OldContent: oldContent,
 						NewContent: params.Content,
 					},
@@ -128,7 +129,7 @@ func NewWriteTool(
 				return resp, nil
 			}
 
-			if err = writeFileWithParents(filePath, []byte(params.Content)); err != nil {
+			if err = writeFilePinned(realPath, []byte(params.Content)); err != nil {
 				return fantasy.NewTextErrorResponse(fmt.Sprintf("Failed to write file: %s", err)), nil
 			}
 
@@ -170,22 +171,36 @@ func NewWriteTool(
 	)
 }
 
-// ensureParentDir creates the parent directories of path. Call it only
-// after the user has granted permission to write path.
-func ensureParentDir(path string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("failed to create parent directories: %w", err)
-	}
-	return nil
-}
-
 // writeFileWithParents writes data to path, creating any missing parent
 // directories. Call it only after write permission has been granted.
-func writeFileWithParents(path string, data []byte) error {
-	if err := ensureParentDir(path); err != nil {
-		return err
+// resolveForPermission resolves path once, before the permission prompt,
+// returning the pinned physical write target alongside the display path
+// and permission scope. The pinned path must be what the write uses:
+// resolving again after approval would follow a symlink retargeted while
+// the prompt was open, writing a target the user never approved.
+func resolveForPermission(root fsext.Root, path string) (realPath, shown, scope string) {
+	realPath, inside := root.Resolve(path)
+	if inside {
+		return realPath, path, root.Lexical
 	}
-	if err := os.WriteFile(path, data, 0o644); err != nil {
+	return realPath, realPath, realPath
+}
+
+// writeFilePinned writes data to physical — the exact path resolved
+// before the permission prompt — refusing a symlink swapped in below it
+// since. The path must NOT be re-resolved here: a link retargeted while
+// the prompt was open would otherwise redirect the write away from the
+// approved target. CreateNoFollow creates missing parents.
+func writeFilePinned(physical string, data []byte) error {
+	outFile, err := fsext.CreateNoFollow(physical, 0o644)
+	if err != nil {
+		return fmt.Errorf("failed to write file: %w", err)
+	}
+	if _, err := outFile.Write(data); err != nil {
+		outFile.Close()
+		return fmt.Errorf("failed to write file: %w", err)
+	}
+	if err := outFile.Close(); err != nil {
 		return fmt.Errorf("failed to write file: %w", err)
 	}
 	return nil

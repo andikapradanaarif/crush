@@ -35,13 +35,8 @@ type Client struct {
 	name   string
 	debug  bool
 
-	// Working directory this LSP is scoped to.
-	cwd string
-	// canonCwd is cwd with symlinks resolved — servers report
-	// canonicalized paths in diagnostic locations (gopls maps /var
-	// to /private/var), so HandlesFile falls back to it when the
-	// workingDir-form prefix check misses.
-	canonCwd string
+	// Working directory this LSP is scoped to, resolved once.
+	root fsext.Root
 
 	// File types this LSP server handles (e.g., .go, .rs, .py)
 	fileTypes []string
@@ -99,8 +94,7 @@ func New(
 		cancelCtx:   cancelCtx,
 		debug:       debug,
 		resolver:    resolver,
-		cwd:         cwd,
-		canonCwd:    filepathext.Canonical(cwd),
+		root:        fsext.NewRoot(cwd),
 	}
 	client.serverState.Store(StateStopped)
 
@@ -196,7 +190,7 @@ func (c *Client) Close(ctx context.Context) error {
 
 // createPowernapClient creates a new powernap client with the current configuration.
 func (c *Client) createPowernapClient() error {
-	rootURI := string(protocol.URIFromPath(c.cwd))
+	rootURI := string(protocol.URIFromPath(c.root.Lexical))
 
 	command, err := c.resolver.ResolveValue(c.config.Command)
 	if err != nil {
@@ -223,7 +217,7 @@ func (c *Client) createPowernapClient() error {
 		WorkspaceFolders: []protocol.WorkspaceFolder{
 			{
 				URI:  rootURI,
-				Name: filepath.Base(c.cwd),
+				Name: filepath.Base(c.root.Lexical),
 			},
 		},
 	}
@@ -239,7 +233,7 @@ func (c *Client) createPowernapClient() error {
 
 // registerHandlers registers the standard LSP notification and request handlers.
 func (c *Client) registerHandlers() {
-	c.RegisterServerRequestHandler("workspace/applyEdit", HandleApplyEdit(c.client.GetOffsetEncoding()))
+	c.RegisterServerRequestHandler("workspace/applyEdit", HandleApplyEdit)
 	c.RegisterServerRequestHandler("workspace/configuration", HandleWorkspaceConfiguration)
 	c.RegisterServerRequestHandler("client/registerCapability", HandleRegisterCapability)
 	c.RegisterServerRequestHandler("window/workDoneProgress/create", HandleWorkDoneProgressCreate)
@@ -435,12 +429,42 @@ func (c *Client) HandlesFile(path string) bool {
 	if c == nil {
 		return false
 	}
-	if !fsext.HasPrefix(path, c.cwd) &&
-		(c.canonCwd == "" || !fsext.HasPrefix(filepathext.Canonical(path), c.canonCwd)) {
-		slog.Debug("File outside workspace", "name", c.name, "file", path, "workDir", c.cwd)
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	// Servers report canonicalized paths in diagnostic locations
+	// (gopls maps /var to /private/var), so fall back to the canonical
+	// form when the as-given path misses the root.
+	if canon := filepathext.Canonical(path); canon != path {
+		if _, inside := c.root.Rel(canon); inside {
+			path = canon
+		}
+	}
+	if _, inside := c.root.Rel(path); !inside {
+		slog.Debug("File outside workspace", "name", c.name, "file", path, "workDir", c.root.Lexical)
+
 		return false
 	}
 	return handlesFiletype(c.name, c.fileTypes, path)
+}
+
+// readFile reads path through the working directory, so a symlink inside it
+// cannot hand the server a file outside it.
+func (c *Client) readFile(path string) ([]byte, error) {
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	name, inside := c.root.Rel(path)
+	if !inside {
+		return nil, fmt.Errorf("%s is outside the working directory", path)
+	}
+	root, err := os.OpenRoot(c.root.Lexical)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	// os.Root also rejects absolute symlinks, even ones pointing inside the project, so such files get no LSP support.
+	return root.ReadFile(name)
 }
 
 // OpenFile opens a file in the LSP server.
@@ -462,8 +486,8 @@ func (c *Client) EnsureFileOpen(ctx context.Context, filepath string) (bool, err
 		return false, nil // Already open
 	}
 
-	// Skip files that do not exist or cannot be read
-	content, err := os.ReadFile(filepath)
+	// Skip files that do not exist, cannot be read or lead outside the working directory
+	content, err := c.readFile(filepath)
 	if err != nil {
 		return false, fmt.Errorf("error reading file: %w", err)
 	}
@@ -488,7 +512,7 @@ func (c *Client) NotifyChange(ctx context.Context, filepath string) error {
 	}
 	uri := string(protocol.URIFromPath(filepath))
 
-	content, err := os.ReadFile(filepath)
+	content, err := c.readFile(filepath)
 	if err != nil {
 		return fmt.Errorf("error reading file: %w", err)
 	}
@@ -635,7 +659,7 @@ func (c *Client) RegisterServerRequestHandler(method string, handler transport.H
 func (c *Client) openKeyConfigFiles(ctx context.Context) {
 	// Try to open each file, ignoring errors if they don't exist
 	for _, file := range c.config.RootMarkers {
-		file = filepath.Join(c.cwd, file)
+		file = filepath.Join(c.root.Lexical, file)
 		if _, err := os.Stat(file); err == nil {
 			// File exists, try to open it
 			if err := c.OpenFile(ctx, file); err != nil {
@@ -656,7 +680,7 @@ func (c *Client) NotifyWorkspaceChange(ctx context.Context) error {
 		return nil
 	}
 	return c.client.NotifyDidChangeWatchedFiles(ctx, []protocol.FileEvent{
-		{URI: protocol.DocumentURI(protocol.URIFromPath(c.cwd)), Type: protocol.Changed},
+		{URI: protocol.DocumentURI(protocol.URIFromPath(c.root.Lexical)), Type: protocol.Changed},
 	})
 }
 
@@ -672,7 +696,7 @@ func (c *Client) RefreshOpenFiles(ctx context.Context) {
 			slog.Warn("Failed to convert URI to path", "uri", uri, "error", err)
 			continue
 		}
-		content, err := os.ReadFile(path)
+		content, err := c.readFile(path)
 		if err != nil {
 			slog.Warn("Failed to read file for refresh", "path", path, "error", err)
 			continue

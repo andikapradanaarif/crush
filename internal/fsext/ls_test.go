@@ -58,3 +58,19 @@ func relPaths(tb testing.TB, in []string, base string) []string {
 	}
 	return out
 }
+
+func TestListDirectoryDoesNotFollowNestedSymlinks(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "a.txt"), []byte("a"), 0o644))
+	outside := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("s"), 0o644))
+	require.NoError(t, os.Symlink(outside, filepath.Join(root, "link")))
+
+	entries, _, err := ListDirectory(root, nil, 3, 100)
+	require.NoError(t, err)
+	for _, e := range entries {
+		require.NotContains(t, e, "secret.txt", "nested symlink must not be followed outside the root")
+	}
+}
