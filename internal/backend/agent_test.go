@@ -75,6 +75,14 @@ func (c *blockingCoordinator) SetHostContext(proto.HostContext)          {}
 func (c *blockingCoordinator) HostContext() proto.HostContext            { return proto.HostContext{} }
 func (c *blockingCoordinator) MainAgent() string                         { return "" }
 
+func (c *blockingCoordinator) SessionModel(context.Context, string) (agent.Model, error) {
+	return agent.Model{}, nil
+}
+
+func (c *blockingCoordinator) SetSessionModel(context.Context, string, config.SelectedModel) error {
+	return nil
+}
+
 func (c *blockingCoordinator) SetMainAgent(agentName string) error {
 	c.lastMainAgentSet.Store(agentName)
 	return c.setMainAgentErr

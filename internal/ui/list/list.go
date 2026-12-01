@@ -277,9 +277,30 @@ func (l *List) itemHeight(idx int) int {
 		return 0
 	}
 	if entry == nil {
+		if h, ok := l.stableHeight(idx); ok {
+			return h
+		}
 		entry = l.render(idx, item)
 	}
 	return entry.height
+}
+
+// stableHeight returns the cached height of the item at idx when only its
+// version is out of date and the item reports that version bumps keep its
+// height (see [HeightStable]). The entry keeps its old version, so the
+// item still re-renders when drawn, and that render corrects the height
+// should it have changed after all.
+func (l *List) stableHeight(idx int) (int, bool) {
+	rawItem := l.items[idx]
+	hs, ok := rawItem.(HeightStable)
+	if !ok || !hs.HeightStable() {
+		return 0, false
+	}
+	entry := l.cache[rawItem]
+	if entry == nil || entry.width != l.width {
+		return 0, false
+	}
+	return entry.height, true
 }
 
 // drawEntry returns a current, drawable entry for the given index,
@@ -336,7 +357,7 @@ func (l *List) render(idx int, item Item) *listCacheEntry {
 		l.totalHeightValid = false
 		// A partly scrolled-out first item grows into the offset, so the
 		// rows below it stay where the user is reading.
-		if idx == l.offsetIdx && l.offsetLine > 0 && entry.height > 0 {
+		if idx == l.offsetIdx && l.offsetLine > 0 && l.rowsBelowVisible(entry.height) {
 			l.offsetLine = max(0, l.offsetLine+len(lines)-entry.height)
 		}
 	}
@@ -344,6 +365,13 @@ func (l *List) render(idx int, item Item) *listCacheEntry {
 	// not mistaken for a later mutation.
 	*entry = listCacheEntry{width: l.width, version: rawItem.Version(), height: len(lines), lines: lines}
 	return entry
+}
+
+// rowsBelowVisible reports whether a later item shows under a first item
+// that was firstHeight lines tall.
+func (l *List) rowsBelowVisible(firstHeight int) bool {
+	return firstHeight > 0 && l.offsetIdx < len(l.items)-1 &&
+		firstHeight-l.offsetLine+max(l.gap, 0) < l.height
 }
 
 // invalidateAll drops every cache entry. Called on width changes.

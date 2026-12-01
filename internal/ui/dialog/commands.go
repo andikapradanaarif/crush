@@ -17,6 +17,9 @@ import (
 	uv "github.com/charmbracelet/ultraviolet"
 )
 
+// commandInfoMaxPercent is the most of a row shortcuts may take before they are hidden; less than timestamps get.
+const commandInfoMaxPercent = 25
+
 // CommandsID is the identifier for the commands dialog.
 const CommandsID = "commands"
 
@@ -73,10 +76,11 @@ type Commands struct {
 
 	customCommands []commands.CustomCommand
 	mcpPrompts     []commands.MCPPrompt
-	// sessionModel is the active session's persisted model override —
-	// nil when the session follows the shared selection (or there is
-	// no session). Session-scoped commands gate on the effective
-	// model it resolves to, not the configured slot.
+	// sessionModel is the active session's resolved effective model —
+	// nil when there is no session. Session-scoped commands gate on
+	// it rather than the configured slot, so a session sticky to a
+	// reasoning model offers reasoning effort even under a
+	// non-reasoning default.
 	sessionModel *config.SelectedModel
 
 	dockerMCPAvailable     *bool
@@ -87,7 +91,7 @@ var _ Dialog = (*Commands)(nil)
 
 // NewCommands creates a new commands dialog. transparent is whether the
 // background color is currently off on screen. sessionModel is the
-// active session's model override, nil when none is pinned.
+// session's resolved effective model selection, nil without a session.
 func NewCommands(com *common.Common, sessionID string, hasSession, hasTodos, hasQueue, transparent bool, customCommands []commands.CustomCommand, mcpPrompts []commands.MCPPrompt, sessionModel *config.SelectedModel) (*Commands, error) {
 	c := &Commands{
 		com:            com,
@@ -121,10 +125,7 @@ func NewCommands(com *common.Common, sessionID string, hasSession, hasTodos, has
 		key.WithKeys("enter", "ctrl+y"),
 		key.WithHelp("enter", "confirm"),
 	)
-	c.keyMap.UpDown = key.NewBinding(
-		key.WithKeys("up", "down"),
-		key.WithHelp("↑/↓", "choose"),
-	)
+	c.keyMap.UpDown = upDownKey("choose")
 	c.keyMap.Next = key.NewBinding(
 		key.WithKeys("down"),
 		key.WithHelp("↓", "next item"),
@@ -141,9 +142,8 @@ func NewCommands(com *common.Common, sessionID string, hasSession, hasTodos, has
 		key.WithKeys("shift+tab"),
 		key.WithHelp("shift+tab", "switch selection prev"),
 	)
-	closeKey := CloseKey
-	closeKey.SetHelp("esc", "cancel")
-	c.keyMap.Close = closeKey
+	c.keyMap.Close = CloseKey
+	c.syncTabKeys()
 
 	if available, known := config.DockerMCPAvailabilityCached(); known {
 		c.dockerMCPAvailable = &available
@@ -172,21 +172,7 @@ func (c *Commands) HandleMsg(msg tea.Msg) Action {
 		c.dockerMCPAvailable = &msg.available
 		c.dockerMCPCheckInFlight = false
 		if c.selected == SystemCommands {
-			// Preserve the current selection across the rebuild to avoid reset
-			var prevID string
-			if item, ok := c.list.SelectedItem().(*CommandItem); ok && item != nil {
-				prevID = item.id
-			}
-			c.setCommandItems(c.selected)
-			if prevID != "" {
-				for i, it := range c.list.FilteredItems() {
-					if ci, ok := it.(*CommandItem); ok && ci != nil && ci.id == prevID {
-						c.list.SetSelected(i)
-						c.list.ScrollToSelected()
-						break
-					}
-				}
-			}
+			c.rebuildCommandItems()
 		}
 		return nil
 	case spinner.TickMsg:
@@ -222,15 +208,11 @@ func (c *Commands) HandleMsg(msg tea.Msg) Action {
 				}
 			}
 		case key.Matches(msg, c.keyMap.Tab):
-			if len(c.customCommands) > 0 || len(c.mcpPrompts) > 0 {
-				c.selected = c.nextCommandType()
-				c.setCommandItems(c.selected)
-			}
+			c.selected = c.nextCommandType()
+			c.setCommandItems(c.selected)
 		case key.Matches(msg, c.keyMap.ShiftTab):
-			if len(c.customCommands) > 0 || len(c.mcpPrompts) > 0 {
-				c.selected = c.previousCommandType()
-				c.setCommandItems(c.selected)
-			}
+			c.selected = c.previousCommandType()
+			c.setCommandItems(c.selected)
 		default:
 			var cmd tea.Cmd
 			for _, item := range c.list.FilteredItems() {
@@ -303,42 +285,23 @@ func commandsRadioView(sty *styles.Styles, selected CommandType, hasUserCmds boo
 // Draw implements [Dialog].
 func (c *Commands) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	t := c.com.Styles
-	width := max(0, min(defaultDialogMaxWidth, area.Dx()-t.Dialog.View.GetHorizontalBorderSize()))
-	height := max(0, min(defaultDialogHeight, area.Dy()-t.Dialog.View.GetVerticalBorderSize()))
 	if area.Dx() != c.windowWidth && c.selected == SystemCommands {
 		c.windowWidth = area.Dx()
-		// since some items in the list depend on width (e.g. toggle sidebar command),
-		// we need to reset the command items when width changes
-		c.setCommandItems(c.selected)
+		// Some items depend on the window width (e.g. toggle sidebar).
+		c.rebuildCommandItems()
 	}
 
-	innerWidth := width - c.com.Styles.Dialog.View.GetHorizontalFrameSize()
-	heightOffset := t.Dialog.Title.GetVerticalFrameSize() + titleContentHeight +
-		t.Dialog.InputPrompt.GetVerticalFrameSize() + inputContentHeight +
-		t.Dialog.HelpView.GetVerticalFrameSize() +
-		t.Dialog.View.GetVerticalFrameSize()
-
-	c.input.SetWidth(dialogInputTextWidth(t, c.input, innerWidth))
-
-	c.list.SetSize(innerWidth, max(0, height-heightOffset))
-
-	// Hide the shortcut hints uniformly when the widest would crowd names.
-	applyInfoColumnVisibility(c.list.FilteredItems(), innerWidth, commandInfoMaxPercent)
-
-	rc := NewRenderContext(t, width)
-	rc.Title = "Commands"
-	rc.TitleInfo = commandsRadioView(t, c.selected, len(c.customCommands) > 0, len(c.mcpPrompts) > 0)
-	inputView := t.Dialog.InputPrompt.Render(c.input.View())
-	rc.AddPart(inputView)
-	listView := t.Dialog.List.Height(c.list.Height()).Render(c.list.Render())
-	rc.AddPart(listView)
-	rc.Help = renderDialogHelp(t, &c.help, c, innerWidth)
-
+	f := newPickerFrame(t, area, defaultDialogMaxWidth, defaultDialogHeight, &c.input, &c.help, c)
+	f.Title = "Commands"
+	f.TitleInfo = commandsRadioView(t, c.selected, len(c.customCommands) > 0, len(c.mcpPrompts) > 0)
 	if c.loading {
-		rc.Help = t.Dialog.HelpView.Width(innerWidth).Render(c.spinner.View() + " Generating Prompt...")
+		f.Help = t.Dialog.HelpView.Width(f.innerWidth).Render(c.spinner.View() + " Generating Prompt...")
 	}
-
-	view := rc.Render()
+	f.addInput()
+	f.addList(c.list, len(c.list.FilteredItems()) == 0, emptyNoMatches, func(listWidth int) {
+		applyInfoColumnVisibility(c.list.FilteredItems(), listWidth, commandInfoMaxPercent)
+	})
+	view := f.Render()
 
 	cur := c.Cursor()
 	DrawCenterCursor(scr, area, view, cur)
@@ -347,12 +310,19 @@ func (c *Commands) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 
 // ShortHelp implements [help.KeyMap].
 func (c *Commands) ShortHelp() []key.Binding {
-	return []key.Binding{
-		c.keyMap.Tab,
-		c.keyMap.UpDown,
-		c.keyMap.Select,
-		c.keyMap.Close,
-	}
+	return dialogHelp(c.keyMap.Select, c.keyMap.Close, c.keyMap.UpDown, c.keyMap.Tab)
+}
+
+// hasCommandTypes reports whether there is more than one list of commands
+// to switch between.
+func (c *Commands) hasCommandTypes() bool {
+	return len(c.customCommands) > 0 || len(c.mcpPrompts) > 0
+}
+
+// syncTabKeys enables tab switching only when there are user commands or MCP prompts.
+func (c *Commands) syncTabKeys() {
+	c.keyMap.Tab.SetEnabled(c.hasCommandTypes())
+	c.keyMap.ShiftTab.SetEnabled(c.hasCommandTypes())
 }
 
 // FullHelp implements [help.KeyMap].
@@ -457,6 +427,31 @@ func (c *Commands) setCommandItems(commandType CommandType) {
 	c.input.SetValue("")
 }
 
+// rebuildCommandItems refreshes the current list's items (some depend on
+// the window width or on background checks) while keeping the typed filter
+// and the selected command, so the rebuild is invisible to the user.
+func (c *Commands) rebuildCommandItems() {
+	var prevID string
+	if item, ok := c.list.SelectedItem().(*CommandItem); ok && item != nil {
+		prevID = item.id
+	}
+	filter := c.input.Value()
+	c.setCommandItems(c.selected)
+	if filter != "" {
+		c.input.SetValue(filter)
+		c.list.SetFilter(filter)
+	}
+	if prevID != "" {
+		for i, it := range c.list.FilteredItems() {
+			if ci, ok := it.(*CommandItem); ok && ci != nil && ci.id == prevID {
+				c.list.SetSelected(i)
+				c.list.ScrollToSelected()
+				break
+			}
+		}
+	}
+}
+
 // defaultCommands returns the list of default system commands.
 func (c *Commands) defaultCommands() []*CommandItem {
 	commands := []*CommandItem{
@@ -493,16 +488,25 @@ func (c *Commands) defaultCommands() []*CommandItem {
 		// Reasoning effort writes the session's model override, so it
 		// gates on the session's effective model — an override pinned
 		// to a reasoning model gets the command even when the shared
-		// model can't reason (and vice versa).
+		// model can't reason (and vice versa). With a session whose
+		// effective model is not yet known, the command stays hidden
+		// rather than gating on a model the session may not run.
 		effortModel := cfg.Models[agentCfg.Model]
-		if c.sessionModel != nil {
-			effortModel = *c.sessionModel
+		effortKnown := true
+		if c.hasSession {
+			if c.sessionModel == nil {
+				effortKnown = false
+			} else {
+				effortModel = *c.sessionModel
+			}
 		}
-		if m := cfg.GetModel(effortModel.Provider, effortModel.Model); m != nil &&
-			m.CanReason() && len(m.ReasoningEffortLevels()) > 0 {
-			commands = append(commands, NewCommandItem(c.com.Styles, "select_reasoning_effort", "Select Reasoning Effort", "", ActionOpenDialog{
-				DialogID: ReasoningID,
-			}))
+		if effortKnown {
+			if m := cfg.GetModel(effortModel.Provider, effortModel.Model); m != nil &&
+				m.CanReason() && len(m.ReasoningEffortLevels()) > 0 {
+				commands = append(commands, NewCommandItem(c.com.Styles, "select_reasoning_effort", "Select Reasoning Effort", "", ActionOpenDialog{
+					DialogID: ReasoningID,
+				}))
+			}
 		}
 	}
 
@@ -624,6 +628,7 @@ func (c *Commands) defaultCommands() []*CommandItem {
 // SetCustomCommands sets the custom commands and refreshes the view if user commands are currently displayed.
 func (c *Commands) SetCustomCommands(customCommands []commands.CustomCommand) {
 	c.customCommands = customCommands
+	c.syncTabKeys()
 	if c.selected == UserCommands {
 		c.setCommandItems(c.selected)
 	}
@@ -632,6 +637,7 @@ func (c *Commands) SetCustomCommands(customCommands []commands.CustomCommand) {
 // SetMCPPrompts sets the MCP prompts and refreshes the view if MCP prompts are currently displayed.
 func (c *Commands) SetMCPPrompts(mcpPrompts []commands.MCPPrompt) {
 	c.mcpPrompts = mcpPrompts
+	c.syncTabKeys()
 	if c.selected == MCPPrompts {
 		c.setCommandItems(c.selected)
 	}

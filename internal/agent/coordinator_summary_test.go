@@ -169,7 +169,7 @@ func TestBuildModelReturnsErrModelNotFound(t *testing.T) {
 	coord := newSummaryTestCoordinator(t, crushJSON)
 
 	// Request a model that doesn't exist in the provider catalog.
-	_, err := coord.buildModel(context.Background(), "missing", true)
+	_, err := coord.slotModel(config.SelectedModelType("missing"), true)
 	require.ErrorIs(t, err, errModelNotFound)
 }
 
@@ -186,6 +186,6 @@ func TestBuildModelReturnsErrModelProviderNotConfigured(t *testing.T) {
 	coord := newSummaryTestCoordinator(t, crushJSON)
 
 	// Request a provider that doesn't exist.
-	_, err := coord.buildModel(context.Background(), "ghost", true)
+	_, err := coord.slotModel(config.SelectedModelType("ghost"), true)
 	require.ErrorIs(t, err, errModelProviderNotConfigured)
 }

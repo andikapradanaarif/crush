@@ -32,6 +32,11 @@ type Prompt struct {
 	canWrite    bool
 	toolNames   []string
 
+	// needsGitStatus reports whether the template mentions GitStatus.
+	// Collecting it spawns git twice, and prompts such as the task
+	// subagent's are rebuilt on every turn without ever rendering it.
+	needsGitStatus bool
+
 	// skillOverrides fetches the repository-scoped skill toggle state at
 	// Build time: which skills the repository disabled and which it
 	// re-enabled over the config. Nil means no overrides.
@@ -80,6 +85,16 @@ type PromptDat struct {
 	// ToolNames are the tools the agent is actually given, which is not
 	// always its whole configured set: some tools depend on the run mode.
 	ToolNames []string
+}
+
+// HasTool reports whether the agent is given the named tool.
+func (d PromptDat) HasTool(name string) bool {
+	return slices.Contains(d.ToolNames, name)
+}
+
+// Tools returns the subset of names the agent is given, in the order asked.
+func (d PromptDat) Tools(names ...string) []string {
+	return slices.DeleteFunc(slices.Clone(names), func(name string) bool { return !d.HasTool(name) })
 }
 
 type ContextFile struct {
@@ -153,6 +168,7 @@ func WithSkillOverrides(disabled, enabled func(ctx context.Context) []string) Op
 // here instead of on every turn that builds it.
 func NewPrompt(name, promptTemplate string, opts ...Option) (*Prompt, error) {
 	t, err := template.New(name).Funcs(template.FuncMap{
+		"join": strings.Join,
 		"hasTool": func(tools []string, name string) bool {
 			return slices.Contains(tools, name)
 		},
@@ -164,6 +180,9 @@ func NewPrompt(name, promptTemplate string, opts ...Option) (*Prompt, error) {
 		name:     name,
 		template: t,
 		now:      time.Now,
+		// A plain text match is deliberately conservative: any template
+		// that could reach the field names it, so none goes without.
+		needsGitStatus: strings.Contains(promptTemplate, "GitStatus"),
 	}
 	for _, opt := range opts {
 		opt(p)
@@ -337,7 +356,7 @@ func (p *Prompt) promptData(ctx context.Context, provider, model string, store *
 	if agent, ok := cfg.Agents[p.name]; ok {
 		data.AgentTools = agent.AllowedTools
 	}
-	if isGit {
+	if isGit && p.needsGitStatus {
 		var err error
 		data.GitStatus, err = getGitStatus(ctx, store.WorkingDir())
 		if err != nil {

@@ -71,6 +71,11 @@ func StripPlanMarkers(text string) string {
 }
 
 func stripPlanMarker(text, marker string) string {
+	// A marker line contains the marker, so text without it has nothing
+	// to strip.
+	if !strings.Contains(text, marker) {
+		return text
+	}
 	lines := strings.Split(text, "\n")
 	kept := lines[:0]
 	inFence := false

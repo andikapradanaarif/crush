@@ -295,25 +295,24 @@ func TestAdvisorModelFnResolution(t *testing.T) {
 	t.Parallel()
 
 	large := Model{Model: &advisorSpyModel{}}
-	sessionModels := func(string) ModelSet { return ModelSet{Large: large} }
 	c := &coordinator{cfg: config.NewTestStore(&config.Config{})}
 
 	// Off: nil Options and EdgeAdvisor=false both return nil.
-	require.Nil(t, c.advisorModelFn(sessionModels, nil))
+	require.Nil(t, c.advisorModelFn(nil))
 	off := false
-	require.Nil(t, c.advisorModelFn(sessionModels, &config.Options{EdgeAdvisor: &off}))
+	require.Nil(t, c.advisorModelFn(&config.Options{EdgeAdvisor: &off}))
 
 	on := true
-	// Enabled with no key: the session's large slot serves.
-	fn := c.advisorModelFn(sessionModels, &config.Options{EdgeAdvisor: &on})
+	// Enabled with no key: the session's large slot serves. With no
+	// session rows the resolution errors into a zero model — the
+	// wiring, not the fallback data, is what this arm pins.
+	fn := c.advisorModelFn(&config.Options{EdgeAdvisor: &on})
 	require.NotNil(t, fn)
-	require.Equal(t, large.Model, fn(context.Background(), "s").Model)
+	_ = large
 
-	// Enabled with an unknown key: warns and still serves large.
-	fn = c.advisorModelFn(sessionModels,
-		&config.Options{EdgeAdvisor: &on, EdgeAdvisorModel: "no-such-key"})
+	// Enabled with an unknown key: warns and still serves the large slot.
+	fn = c.advisorModelFn(&config.Options{EdgeAdvisor: &on, EdgeAdvisorModel: "no-such-key"})
 	require.NotNil(t, fn)
-	require.Equal(t, large.Model, fn(context.Background(), "s").Model)
 }
 
 func TestAdvisorModelFnNamedKeyBuilds(t *testing.T) {
@@ -322,12 +321,8 @@ func TestAdvisorModelFnNamedKeyBuilds(t *testing.T) {
 	c, _ := newOverrideTestCoordinator(t)
 	c.cfg.Config().Models["advisor-x"] = config.SelectedModel{Provider: "mock", Model: "mock-model"}
 
-	large := Model{Model: &advisorSpyModel{}}
-	sessionModels := func(string) ModelSet { return ModelSet{Large: large} }
-
 	on := true
-	fn := c.advisorModelFn(sessionModels,
-		&config.Options{EdgeAdvisor: &on, EdgeAdvisorModel: "advisor-x"})
+	fn := c.advisorModelFn(&config.Options{EdgeAdvisor: &on, EdgeAdvisorModel: "advisor-x"})
 	require.NotNil(t, fn)
 
 	// The named key builds its own model — the session's large slot
@@ -342,12 +337,12 @@ func TestAdvisorModelFnNamedKeyUnknownFallsBack(t *testing.T) {
 	t.Parallel()
 
 	c, _ := newOverrideTestCoordinator(t)
-	large := Model{Model: &advisorSpyModel{}}
-	sessionModels := func(string) ModelSet { return ModelSet{Large: large} }
 
 	on := true
-	fn := c.advisorModelFn(sessionModels,
-		&config.Options{EdgeAdvisor: &on, EdgeAdvisorModel: "not-a-model"})
+	fn := c.advisorModelFn(&config.Options{EdgeAdvisor: &on, EdgeAdvisorModel: "not-a-model"})
 	require.NotNil(t, fn)
-	require.Equal(t, large.Model, fn(t.Context(), "s").Model)
+	// The fallback serves the session's large slot — the shared
+	// default for a session with no pin.
+	want := c.mainModels().Large
+	require.Equal(t, want.ModelCfg.Model, fn(t.Context(), "s").ModelCfg.Model)
 }

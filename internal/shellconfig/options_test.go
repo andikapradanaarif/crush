@@ -267,6 +267,26 @@ func TestOption_UIExitBanner(t *testing.T) {
 	require.Contains(t, err.Error(), "expects default, compact, or none")
 }
 
+func TestOption_UIScrollSpeed(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "crushrc")
+	jsonBytes, err := LoadShellConfig(t.Context(), path, []byte(`option ui scroll-speed 2.5`))
+	require.NoError(t, err)
+
+	var result map[string]any
+	require.NoError(t, json.Unmarshal(jsonBytes, &result))
+
+	ui := result["options"].(map[string]any)["tui"].(map[string]any)
+	require.Equal(t, 2.5, ui["scroll_speed"])
+
+	for _, bad := range []string{"abc", "0", "-1", "NaN", "+Inf", "-Inf", "inf"} {
+		_, err = LoadShellConfig(t.Context(), path, []byte(`option ui scroll-speed `+bad))
+		require.Error(t, err, "scroll-speed %q must be rejected", bad)
+		require.Contains(t, err.Error(), "positive finite number")
+	}
+}
+
 func TestOption_UINerdFonts(t *testing.T) {
 	t.Parallel()
 

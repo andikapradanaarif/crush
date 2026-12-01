@@ -13,7 +13,6 @@ import (
 	"github.com/charmbracelet/crush/internal/ui/list"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	uv "github.com/charmbracelet/ultraviolet"
-	"github.com/sahilm/fuzzy"
 )
 
 const (
@@ -35,8 +34,9 @@ type Reasoning struct {
 	// pins the session's model override rather than the global slot.
 	// sessionModel is the session's persisted override — nil when the
 	// session follows the shared selection.
-	sessionID    string
-	sessionModel *config.SelectedModel
+	sessionID      string
+	sessionModel   *config.SelectedModel
+	effectiveModel config.SelectedModel
 
 	keyMap struct {
 		Select   key.Binding
@@ -49,14 +49,11 @@ type Reasoning struct {
 
 // ReasoningItem represents a reasoning effort list item.
 type ReasoningItem struct {
-	*list.Versioned
+	pickerRow
 	effort    string
 	title     string
 	isCurrent bool
 	t         *styles.Styles
-	m         fuzzy.Match
-	cache     map[int]string
-	focused   bool
 }
 
 var (
@@ -66,8 +63,12 @@ var (
 
 // NewReasoning creates a new reasoning effort dialog. A non-empty
 // sessionID scopes the selection to that session's model override.
-func NewReasoning(com *common.Common, sessionID string, sessionModel *config.SelectedModel) (*Reasoning, error) {
-	r := &Reasoning{com: com, sessionID: sessionID, sessionModel: sessionModel}
+// effectiveModel is the session's resolved effective selection — the
+// caller probes it off the Update goroutine before opening, since
+// probing here would block the UI; the zero selection falls back
+// to the persisted override or configured slot.
+func NewReasoning(com *common.Common, sessionID string, sessionModel *config.SelectedModel, effectiveModel config.SelectedModel) (*Reasoning, error) {
+	r := &Reasoning{com: com, sessionID: sessionID, sessionModel: sessionModel, effectiveModel: effectiveModel}
 
 	help := help.New()
 	help.Styles = com.Styles.DialogHelpStyles()
@@ -94,10 +95,7 @@ func NewReasoning(com *common.Common, sessionID string, sessionModel *config.Sel
 		key.WithKeys("up", "ctrl+p"),
 		key.WithHelp("↑", "previous item"),
 	)
-	r.keyMap.UpDown = key.NewBinding(
-		key.WithKeys("up", "down"),
-		key.WithHelp("↑/↓", "choose"),
-	)
+	r.keyMap.UpDown = upDownKey("choose")
 	r.keyMap.Close = CloseKey
 
 	if err := r.setReasoningItems(); err != nil {
@@ -171,46 +169,29 @@ func (r *Reasoning) Cursor() *tea.Cursor {
 // Draw implements [Dialog].
 func (r *Reasoning) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	t := r.com.Styles
-	width := max(0, min(reasoningDialogMaxWidth, area.Dx()-t.Dialog.View.GetHorizontalBorderSize()))
-	innerWidth := width - t.Dialog.View.GetHorizontalFrameSize()
-
-	r.input.SetWidth(dialogInputTextWidth(t, r.input, innerWidth))
-
-	// Size the dialog to fit the list content, clamped to min/max bounds.
-	listTotalHeight := r.list.TotalHeight()
-	heightOffset := t.Dialog.Title.GetVerticalFrameSize() + titleContentHeight +
-		t.Dialog.InputPrompt.GetVerticalFrameSize() + inputContentHeight +
-		t.Dialog.HelpView.GetVerticalFrameSize() +
-		t.Dialog.View.GetVerticalFrameSize()
-	desiredHeight := heightOffset + listTotalHeight
-	maxAvailable := area.Dy() - t.Dialog.View.GetVerticalBorderSize()
-	height := max(reasoningDialogMinHeight, min(reasoningDialogMaxHeight, desiredHeight, maxAvailable))
-
-	listHeight, listTotalHeight, _ := sizeDialogList(t, r.list, innerWidth, height)
-
-	rc := NewRenderContext(t, width)
-	rc.Title = "Select Reasoning Effort"
+	f := newPickerFrame(t, area, reasoningDialogMaxWidth, 0, &r.input, &r.help, r)
+	f.Title = "Select Reasoning Effort"
 	if r.sessionID != "" {
 		// Marks the scope so a session write isn't mistaken for the
 		// global model slot.
-		rc.Title += " (this session)"
+		f.Title += " (this session)"
 	}
-	inputView := t.Dialog.InputPrompt.Render(r.input.View())
-	rc.AddPart(inputView)
+	f.addInput()
+	// Fit the dialog to the list content, within the min/max bounds, and
+	// then to the area: the minimum must not push the border off-screen.
+	border := t.Dialog.View.GetVerticalBorderSize()
+	desired := f.ChromeHeight() + t.Dialog.List.GetVerticalFrameSize() + r.list.TotalHeight() - border
+	f.height = max(0, min(max(reasoningDialogMinHeight, min(reasoningDialogMaxHeight, desired)), area.Dy()-border)) + border
 
 	visibleCount := len(r.list.FilteredItems())
-	if r.list.Height() >= visibleCount {
-		r.list.ScrollToTop()
-	} else {
-		r.list.ScrollToSelected()
-	}
-
-	listView := t.Dialog.List.Height(r.list.Height()).Render(r.list.Render())
-	listView = joinScrollbar(t, listView, listHeight, listTotalHeight, listHeight, r.list.Offset())
-	rc.AddPart(listView)
-	rc.Help = renderDialogHelp(t, &r.help, r, innerWidth)
-
-	view := rc.Render()
+	f.addList(r.list, visibleCount == 0, emptyNoMatches, func(int) {
+		if r.list.Height() >= visibleCount {
+			r.list.ScrollToTop()
+		} else {
+			r.list.ScrollToSelected()
+		}
+	})
+	view := f.Render()
 
 	cur := r.Cursor()
 	DrawCenterCursor(scr, area, view, cur)
@@ -219,11 +200,7 @@ func (r *Reasoning) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 
 // ShortHelp implements [help.KeyMap].
 func (r *Reasoning) ShortHelp() []key.Binding {
-	return []key.Binding{
-		r.keyMap.UpDown,
-		r.keyMap.Select,
-		r.keyMap.Close,
-	}
+	return dialogHelp(r.keyMap.Select, r.keyMap.Close, r.keyMap.UpDown)
 }
 
 // FullHelp implements [help.KeyMap].
@@ -250,10 +227,14 @@ func (r *Reasoning) setReasoningItems() error {
 	}
 
 	// The session's effective model drives both the offered levels
-	// and the current marker — a session override can point at a
-	// different model than the configured slot.
+	// and the current marker — a session stuck to its last reply's
+	// model must be offered that model's levels, not the configured
+	// default's. The caller resolves it through the memoized probe;
+	// here the zero value just falls back to the override row.
 	selectedModel := cfg.Models[agentCfg.Model]
-	if r.sessionModel != nil {
+	if r.effectiveModel.Model != "" {
+		selectedModel = r.effectiveModel
+	} else if r.sessionModel != nil {
 		selectedModel = *r.sessionModel
 	}
 	model := cfg.GetModel(selectedModel.Provider, selectedModel.Model)
@@ -280,7 +261,7 @@ func (r *Reasoning) setReasoningItems() error {
 		// the configured model for no effect.
 		isCurrent := r.sessionModel.ReasoningEffort == ""
 		items = append(items, &ReasoningItem{
-			Versioned: list.NewVersioned(),
+			pickerRow: newPickerRow(),
 			effort:    "",
 			title:     "Model default",
 			isCurrent: isCurrent,
@@ -292,13 +273,14 @@ func (r *Reasoning) setReasoningItems() error {
 	}
 	for _, level := range levels {
 		display := cmp.Or(level.Display, common.FormatReasoningEffort(level.Value))
-		items = append(items, &ReasoningItem{
-			Versioned: list.NewVersioned(),
+		item := &ReasoningItem{
+			pickerRow: newPickerRow(),
 			effort:    level.Value,
 			title:     display,
 			isCurrent: level.Value == currentEffort,
 			t:         r.com.Styles,
-		})
+		}
+		items = append(items, item)
 		if level.Value == currentEffort {
 			selectedIndex = len(items) - 1
 		}
@@ -320,41 +302,11 @@ func (r *ReasoningItem) ID() string {
 	return r.effort
 }
 
-// SetFocused sets the focus state of the reasoning item.
-func (r *ReasoningItem) SetFocused(focused bool) {
-	if r.focused == focused {
-		return
-	}
-	r.cache = nil
-	r.focused = focused
-	if r.Versioned != nil {
-		r.Bump()
-	}
-}
-
-// SetMatch sets the fuzzy match for the reasoning item.
-func (r *ReasoningItem) SetMatch(m fuzzy.Match) {
-	if sameFuzzyMatch(r.m, m) {
-		return
-	}
-	r.cache = nil
-	r.m = m
-	if r.Versioned != nil {
-		r.Bump()
-	}
-}
-
 // Render returns the string representation of the reasoning item.
 func (r *ReasoningItem) Render(width int) string {
 	info := ""
 	if r.isCurrent {
 		info = "current"
 	}
-	styles := ListItemStyles{
-		ItemBlurred:     r.t.Dialog.NormalItem,
-		ItemFocused:     r.t.Dialog.SelectedItem,
-		InfoTextBlurred: r.t.Dialog.ListItem.InfoBlurred,
-		InfoTextFocused: r.t.Dialog.ListItem.InfoFocused,
-	}
-	return renderItem(styles, r.title, info, r.focused, width, r.cache, &r.m)
+	return r.render(defaultListItemStyles(r.t), r.title, info, width)
 }

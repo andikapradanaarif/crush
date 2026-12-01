@@ -754,7 +754,6 @@ func TestSummarize_RendersVerbatim(t *testing.T) {
 		Model:    model,
 		ModelCfg: config.SelectedModel{Model: "fake-model", Provider: "fake"},
 	}, Model{})
-	a.systemPromptPrefix = csync.NewValue("")
 	a.activeRequests = csync.NewMap[string, *activeCancel]()
 	a.messageQueue = csync.NewMap[string, []SessionAgentCall]()
 

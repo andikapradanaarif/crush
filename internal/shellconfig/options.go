@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -40,7 +41,10 @@ import (
 //	option pinentry-integrated false
 //	option pinentry-cache-timeout 300
 //	option coreutils turtle
+//	option default-mode plan
 //	option experimental client-server true
+//	option cache-warming true
+//	option cache-warming-interval 240
 //
 // Boolean shortcuts: for boolean fields, omitting the value sets it to true.
 func handleOption(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -134,6 +138,17 @@ func handleOption(ctx context.Context, args []string, stdin io.Reader, stdout, s
 			return usage(stderr, fmt.Sprintf("option: coreutils expects turtle, system, auto, or off, got %q", val))
 		}
 		o["coreutils"] = val
+		slog.Info("Option set in shell config", "key", key, "value", val)
+		return nil
+	}
+
+	if key == "default-mode" {
+		switch val {
+		case "normal", "yolo", "sysadmin", "plan":
+		default:
+			return usage(stderr, fmt.Sprintf("option: default-mode expects normal, yolo, sysadmin, or plan, got %q", val))
+		}
+		o["default_mode"] = val
 		slog.Info("Option set in shell config", "key", key, "value", val)
 		return nil
 	}
@@ -262,6 +277,8 @@ var optionSpecs = map[string]optionSpec{
 	"notebook-hydration":       {jsonKey: "notebook_hydration", kind: optBool},
 	"pinentry-integrated":      {jsonKey: "pinentry_integrated", kind: optBool},
 
+	"cache-warming": {jsonKey: "cache_warming", kind: optBool},
+
 	// Boolean fields exposed positively but stored as their negation.
 	"metrics":              {jsonKey: "disable_metrics", kind: optBool, inverted: true},
 	"auto-summarize":       {jsonKey: "disable_auto_summarize", kind: optBool, inverted: true},
@@ -283,6 +300,7 @@ var optionSpecs = map[string]optionSpec{
 	"request-timeout":        {jsonKey: "request_timeout", kind: optInt},
 	"max-background-jobs":    {jsonKey: "max_background_jobs", kind: optInt},
 	"pinentry-cache-timeout": {jsonKey: "pinentry_cache_timeout", kind: optInt},
+	"cache-warming-interval": {jsonKey: "cache_warming_interval", kind: optInt},
 
 	// List fields. Keys are singular because each call appends one value.
 	"context-path":        {jsonKey: "context_paths", kind: optList},
@@ -318,7 +336,7 @@ func optionPrompt(options map[string]any, args []string, stderr io.Writer) error
 // that live under options.tui rather than as top-level options.
 func optionUI(options map[string]any, args []string, stderr io.Writer) error {
 	if len(args) != 4 {
-		return usage(stderr, "usage: option ui <compact|diff|transparent|mouse|nerd-fonts|scrollbar|completions-max-depth|completions-max-items|exit-banner> <value>")
+		return usage(stderr, "usage: option ui <compact|diff|transparent|mouse|nerd-fonts|scrollbar|scroll-speed|completions-max-depth|completions-max-items|exit-banner> <value>")
 	}
 
 	key := args[2]
@@ -341,6 +359,12 @@ func optionUI(options map[string]any, args []string, stderr io.Writer) error {
 			return usage(stderr, fmt.Sprintf("option ui exit-banner expects default, compact, or none, got %q", value))
 		}
 		ui["exit_banner"] = value
+	case "scroll-speed":
+		parsed, err := strconv.ParseFloat(value, 64)
+		if err != nil || parsed <= 0 || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+			return usage(stderr, fmt.Sprintf("option ui scroll-speed expects a positive finite number, got %q", value))
+		}
+		ui["scroll_speed"] = parsed
 	case "completions-max-depth", "completions-max-items":
 		parsed, err := strconv.Atoi(value)
 		if err != nil || parsed < 0 {

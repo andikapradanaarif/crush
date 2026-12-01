@@ -254,6 +254,10 @@ func (w *AppWorkspace) AgentQueuedPrompts(sessionID string) int {
 	return w.app.Agent().QueuedPrompts(sessionID)
 }
 
+func (w *AppWorkspace) AgentRunningBackgroundJobs(sessionID string) int {
+	return w.app.RunningBackgroundJobs(context.Background(), sessionID)
+}
+
 func (w *AppWorkspace) AgentQueuedPromptsList(sessionID string) []string {
 	if w.app.Agent() == nil {
 		return nil
@@ -331,6 +335,15 @@ func (w *AppWorkspace) SetSessionModel(ctx context.Context, sessionID string, mo
 
 func (w *AppWorkspace) UpdateSummaryModel(ctx context.Context) error {
 	return w.app.UpdateSummaryModel(ctx)
+}
+
+func (w *AppWorkspace) AgentSessionStatus(sessionID string) (busy bool, model AgentModel) {
+	coord := w.app.Agent()
+	if coord == nil {
+		return false, AgentModel{}
+	}
+	m, _ := coord.SessionModel(context.Background(), sessionID)
+	return coord.IsSessionBusy(sessionID), AgentModel{CatwalkCfg: m.CatwalkCfg, ModelCfg: m.ModelCfg}
 }
 
 func (w *AppWorkspace) InitCoderAgent(ctx context.Context) error {

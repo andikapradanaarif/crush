@@ -88,6 +88,26 @@ func (a *sessionAgent) recordUsage(sessionID string, result *fantasy.AgentResult
 	})
 }
 
+// recordWarmUsage returns the usage sink a cache warmer reports into:
+// the warm request's tokens fold into the session ledger like any
+// other invocation's, except Steps — a warm is not a conversation
+// step. Nil when the ledger is unavailable, so the warmer skips the
+// report entirely.
+func (a *sessionAgent) recordWarmUsage(sessionID string) func(fantasy.Usage) {
+	if a.usageLedger == nil || sessionID == "" {
+		return nil
+	}
+	return func(u fantasy.Usage) {
+		a.usageLedger.Update(sessionID, func(cur *ledgerUsage) {
+			cur.InputTokens += u.InputTokens
+			cur.OutputTokens += u.OutputTokens
+			cur.ReasoningTokens += u.ReasoningTokens
+			cur.CacheCreationTokens += u.CacheCreationTokens
+			cur.CacheReadTokens += u.CacheReadTokens
+		})
+	}
+}
+
 // requestStats accumulates per-session request-size telemetry: the
 // prompt-token growth curve and the last rendered request's byte
 // composition — the "does context stay flat" signal the eval

@@ -236,9 +236,10 @@ type Service interface {
 type Run struct {
 	SessionID string
 	// ToolCallID is the call whose observation carried this verdict
-	// into the ledger — the originating call for synchronous runs,
-	// the polling/killing call for background completions. Empty
-	// where no tool call exists (user `!` commands, shell runs).
+	// into the ledger — the originating call for synchronous runs
+	// and report-delivered background completions, the polling or
+	// killing call for the other background paths. Empty where no
+	// tool call exists (user `!` commands, shell runs).
 	ToolCallID string
 	Command    string
 	// CWD is the directory the command's output paths resolve

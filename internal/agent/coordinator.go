@@ -77,6 +77,17 @@ var (
 	errModelNotFound              = errors.New("model not found in provider config")
 )
 
+// aheadRefreshTimeout bounds an OAuth renewal that runs ahead of expiry.
+// It is detached from the turn, so nothing else would ever stop it.
+const aheadRefreshTimeout = 2 * time.Minute
+
+// backgroundRefreshShutdownWait bounds how long shutdown waits for an
+// ahead-of-time OAuth renewal to save its result. Shutdown cancels a
+// renewal that has not reached the provider yet, so the wait only matters
+// for one whose exchange is already in flight, and it has to cover that
+// exchange plus the write to disk.
+const backgroundRefreshShutdownWait = config.TokenExchangeTimeout + 5*time.Second
+
 // servingProvider returns the fantasy provider package that serves the
 // given provider and model. Providers with bespoke SDKs (Bedrock, Azure,
 // Google, Vertex AI, OpenRouter, Vercel, Hyper) are selected by ID;
@@ -147,6 +158,10 @@ type Coordinator interface {
 	Model() Model
 	UpdateModels(ctx context.Context) error
 	UpdateSummaryModel(ctx context.Context) error
+	// SetSessionModel pins a session's model from its next turn on.
+	SetSessionModel(ctx context.Context, sessionID string, model config.SelectedModel) error
+	// SessionModel reports the model a session runs on.
+	SessionModel(ctx context.Context, sessionID string) (Model, error)
 	GenerateTitle(ctx context.Context, sessionID, prompt string)
 	// SetSessionModelOverride pins the session's large model slot to
 	// the given selection. It applies to the next run on that
@@ -198,6 +213,7 @@ type coordinator struct {
 	summaryFailure *summaryFailureState
 	summaryErrMu   sync.Mutex
 	shellOwner     any
+	roots          *session.Roots
 
 	// agentMu guards mainAgent and mainAgentName: SetMainAgent runs on
 	// HTTP handler goroutines while runs, cancels, and probes read the
@@ -285,20 +301,19 @@ type coordinator struct {
 	// handoff contract as memParams, for the boundary thresholds
 	// and per-edge flags every built agent's edges consult.
 	edgeParams params.Edges
-	// models is shared by every agent; rebuildMu serializes rebuilds of it.
-	models    csync.Value[coordinatorModels]
-	rebuildMu sync.Mutex
 	// modelOverrideMu serializes modelOverrides writes so a lazy
 	// rehydrate can't clobber a pin that landed during its store read:
 	// the seed path rechecks under this mutex, and the set/clear/delete
 	// writers hold it across their map mutation.
 	modelOverrideMu sync.Mutex
 
-	// modelOverrides pins the large model slot per session: a session
-	// with an entry resolves it instead of the shared selection. Like
-	// agent.Model pinning, an override is built once and keeps its
-	// provider across shared rebuilds until the override is reset.
-	modelOverrides *csync.Map[string, Model]
+	// modelOverrides pins the large model selection per session: a
+	// session with an entry resolves it instead of stickiness or the
+	// shared selection. The selection builds through the shared build
+	// cache, so an override follows credential refreshes like any other
+	// user of the selection. An empty selection is the cached
+	// "no override" verdict.
+	modelOverrides *csync.Map[string, config.SelectedModel]
 	// modelOverrideGen counts pin/clear mutations per session under
 	// modelOverrideMu — the lazy seed's resurrect-race guard: a bump
 	// between the store read and the recheck discards the stale row.
@@ -306,11 +321,24 @@ type coordinator struct {
 
 	// awsRefresh shares one AWS SSO login among requests that need it.
 	awsRefresh singleflight.Group
-	// modelsGen counts rebuilds; override models rebuild when it moves.
+	// modelsGen counts rebuilds; shared builds refresh when it moves.
 	modelsGen atomic.Uint64
-	// overrideModels shares builds of per-dispatch model overrides.
-	overrideModelsMu sync.Mutex
-	overrideModels   map[overrideModelKey]*overrideModel
+	// builds shares provider clients across every agent and session.
+	buildsMu sync.Mutex
+	builds   map[buildKey]*sharedBuild
+
+	// sessionModels is the selection each session is explicitly
+	// pinned to in memory — CLI --model/--reasoning-effort and the
+	// ephemeral session-model endpoint. Explicit pins outrank even
+	// the persisted override: they are newer, per-process intent.
+	sessionModelsMu sync.Mutex
+	sessionModels   map[string]config.SelectedModel
+	// sessionImplicitPins materializes sticky resolution — a fresh
+	// session's first default, or the model of its last reply — so
+	// later picks elsewhere can't move the session. Bookkeeping, not
+	// intent: it ranks BELOW the persisted override, which is why it
+	// must be a separate lane from the explicit pins.
+	sessionImplicitPins map[string]config.SelectedModel
 
 	// dispatched tracks detached subagents by parent session and label.
 	dispatched *csync.Map[string, *dispatchedAgent]
@@ -355,6 +383,19 @@ type coordinator struct {
 	// titles is shared by every agent built here, sub-agents included, so
 	// CancelAll on the current agent drains all title generation.
 	titles titleTracker
+
+	// bgRefreshMu guards bgRefreshClosed and bgRefreshInFlight, and makes
+	// checking them and registering with bgRefreshes one step, so shutdown
+	// cannot miss a renewal that starts just as it begins.
+	bgRefreshMu       sync.Mutex
+	bgRefreshClosed   bool
+	bgRefreshCtx      context.Context // cancelled when shutdown begins
+	bgRefreshCancel   context.CancelFunc
+	bgRefreshInFlight map[string]bool // provider ID -> ahead-of-time renewal running
+	bgRefreshes       sync.WaitGroup
+	// refreshAhead performs an ahead-of-time renewal. Nil means the
+	// config store's RefreshOAuthToken; tests substitute their own.
+	refreshAhead func(ctx context.Context, providerID string) error
 }
 
 // summaryFailureState records the last logged summary model resolution
@@ -409,6 +450,10 @@ type CoordinatorOptions struct {
 	// ShellOwner tags the background shells the bash tool starts, so the
 	// owner can stop its own shells without touching anyone else's.
 	ShellOwner any
+	// SessionRoots resolves subagent sessions to their top-level session,
+	// so a subagent's background jobs belong to the session it serves.
+	// Nil gives the coordinator its own.
+	SessionRoots *session.Roots
 }
 
 func NewCoordinator(ctx context.Context, opts CoordinatorOptions) (Coordinator, error) {
@@ -458,10 +503,11 @@ func NewCoordinator(ctx context.Context, opts CoordinatorOptions) (Coordinator, 
 		detachedWork:          &sync.WaitGroup{},
 		memParams:             opts.MemParams.OrDefault(),
 		edgeParams:            opts.EdgeParams.OrDefault(),
-		modelOverrides:        csync.NewMap[string, Model](),
+		modelOverrides:        csync.NewMap[string, config.SelectedModel](),
 		modelOverrideGen:      make(map[string]uint64),
 		hookRunner:            opts.HookRunner,
 		shellOwner:            opts.ShellOwner,
+		roots:                 cmp.Or(opts.SessionRoots, new(session.Roots)),
 		dispatched:            csync.NewMap[string, *dispatchedAgent](),
 		backgroundAfter:       subAgentBackgroundAfter,
 	}
@@ -524,7 +570,10 @@ func NewCoordinator(ctx context.Context, opts CoordinatorOptions) (Coordinator, 
 	}
 	c.promptTexts = promptTexts
 
-	coderPrompt, err := c.newPrompt("coder", c.skillOverrideOptions()...)
+	coderPrompt, err := c.newPrompt("coder", append(
+		c.skillOverrideOptions(),
+		prompt.WithToolNames(c.effectiveToolNames(agentCfg, false)),
+	)...)
 	if err != nil {
 		return nil, err
 	}
@@ -635,6 +684,13 @@ func (c *coordinator) watchSessionDeletions() {
 			c.modelOverrideGen[ev.Payload.ID]++
 			c.modelOverrideMu.Unlock()
 		}
+		// The pin lanes are keyed by session ID and never reused, so
+		// dropping them here keeps a long-lived server from leaking
+		// an entry per deleted session.
+		c.sessionModelsMu.Lock()
+		delete(c.sessionModels, ev.Payload.ID)
+		delete(c.sessionImplicitPins, ev.Payload.ID)
+		c.sessionModelsMu.Unlock()
 		if c.edgeStats != nil {
 			c.edgeStats.Del(ev.Payload.ID)
 		}
@@ -861,7 +917,7 @@ func (c *coordinator) RunAccepted(ctx context.Context, accept *AcceptedRun, sess
 // Accepted so sessionAgent.Run can consume the accept reservation under
 // dispatchMu; when nil (the in-process/local path) no accept tracking
 // applies.
-// runReport delivers a subagent report: it folds into a turn in progress, or
+// runReport delivers a subagent or job report: it folds into a turn in progress, or
 // starts one.
 func (c *coordinator) runReport(ctx context.Context, sessionID string, report message.SubAgentReport) (*fantasy.AgentResult, error) {
 	return c.run(ctx, nil, &report, sessionID, report.PromptText())
@@ -905,7 +961,10 @@ func (c *coordinator) run(ctx context.Context, accept *AcceptedRun, report *mess
 		slog.Error("Failed to rebuild system prompt after skill toggle", "error", err)
 	}
 
-	model := c.effectiveSessionModel(agent, sessionID)
+	model, err := c.modelForSession(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
 	maxTokens := model.CatwalkCfg.DefaultMaxTokens
 	if model.ModelCfg.MaxTokens != 0 {
 		maxTokens = model.ModelCfg.MaxTokens
@@ -1472,17 +1531,53 @@ func (c *coordinator) buildAgent(ctx context.Context, ready *errgroup.Group, pro
 	return c.buildAgentWithModels(ctx, ready, prompt, agent, isSubAgent, nil)
 }
 
+// resolveSessionModels wraps a shared model-set resolver with session-aware
+// resolution: an explicit ephemeral pin (CLI flags, the ephemeral
+// endpoint) pins strongest as the newest intent, then the persisted
+// override, then the implicit sticky-materialization pin, then the
+// shared default. No ctx — all pin layers are in-memory lookups.
+func (c *coordinator) resolveSessionModels(shared func() ModelSet, isSubAgent bool) func(string) ModelSet {
+	return func(sessionID string) ModelSet {
+		if sessionID != "" {
+			serve := func(sel config.SelectedModel) (ModelSet, bool) {
+				m, err := c.selectionModel(sel, isSubAgent)
+				if err != nil {
+					return ModelSet{}, false
+				}
+				s := shared()
+				s.Large = m
+				return s, true
+			}
+			c.sessionModelsMu.Lock()
+			explicit, pinned := c.sessionModels[sessionID]
+			implicit, implicitPinned := c.sessionImplicitPins[sessionID]
+			c.sessionModelsMu.Unlock()
+			if pinned {
+				if s, ok := serve(explicit); ok {
+					return s
+				}
+			}
+			if sel, ok := c.sessionModelOverride(sessionID); ok {
+				if s, ok := serve(sel); ok {
+					return s
+				}
+			}
+			if implicitPinned {
+				if s, ok := serve(implicit); ok {
+					return s
+				}
+			}
+		}
+		return shared()
+	}
+}
+
 // buildAgentWithModels builds an agent whose model set can be replaced.
 // modelsFn nil keeps the coordinator's shared set: main models for the
 // coder and plan agents, subagent models for subagents. A dispatch with
 // a model override passes a function serving that override, so every
 // per-turn model read picks it up.
 func (c *coordinator) buildAgentWithModels(ctx context.Context, ready *errgroup.Group, prompt *prompt.Prompt, agent config.Agent, isSubAgent bool, modelsFn func() ModelSet) (SessionAgent, error) {
-	if c.models.Get().large.Model == nil {
-		if err := c.rebuildModels(ctx); err != nil {
-			return nil, err
-		}
-	}
 	models := c.mainModels
 	if isSubAgent {
 		models = c.subAgentModels
@@ -1491,15 +1586,19 @@ func (c *coordinator) buildAgentWithModels(ctx context.Context, ready *errgroup.
 	// (agent.Model); an unknown or empty key falls back to the shared
 	// large selection. A pinned model rebuilds with the agent rather
 	// than on credential refresh, same as pre-shared-models.
-	if _, ok := c.cfg.Config().Models[agent.Model]; ok && agent.Model != config.SelectedModelTypeLarge {
-		pinned, err := c.buildModel(ctx, agent.Model, isSubAgent)
-		if err != nil {
+	if sel, ok := c.cfg.Config().Models[agent.Model]; ok && agent.Model != config.SelectedModelTypeLarge {
+		if _, err := c.selectionModel(sel, isSubAgent); err != nil {
 			return nil, fmt.Errorf("agent %s model %q: %w", agent.ID, agent.Model, err)
 		}
 		shared := models
 		models = func() ModelSet {
 			s := shared()
-			s.Large = pinned
+			// Resolve through the shared build each time so a
+			// credential refresh reaches the pin like any other
+			// build; a failed refresh keeps the previous build.
+			if pinned, err := c.selectionModel(sel, isSubAgent); err == nil {
+				s.Large = pinned
+			}
 			return s
 		}
 	}
@@ -1508,10 +1607,14 @@ func (c *coordinator) buildAgentWithModels(ctx context.Context, ready *errgroup.
 	if modelsFn != nil {
 		models = modelsFn
 	}
+	sessionModelsFn := c.resolveSessionModels(models, isSubAgent)
 	large := models().Large
-	sessionModels := c.sessionModels(models, isSubAgent)
+	if large.Model == nil {
+		// Surface why the configured model does not build.
+		_, err := c.slotModel(config.SelectedModelTypeLarge, isSubAgent)
+		return nil, cmp.Or(err, errModelNotFound)
+	}
 
-	largeProviderCfg, _ := c.cfg.Config().Providers.Get(large.ModelCfg.Provider)
 	// Prior-turn collapse and supersession stubs both print
 	// recall("result:<id>") recovery pointers, so they need the
 	// notebook AND the recall tool — disabling either via config or
@@ -1533,8 +1636,7 @@ func (c *coordinator) buildAgentWithModels(ctx context.Context, ready *errgroup.
 		memTelemetry = c.memoryTelemetry
 	}
 	result := NewSessionAgent(SessionAgentOptions{
-		Models:               sessionModels,
-		SystemPromptPrefix:   largeProviderCfg.SystemPromptPrefix,
+		Models:               sessionModelsFn,
 		SystemPrompt:         "",
 		IsSubAgent:           isSubAgent,
 		DisableAutoSummarize: c.cfg.Config().Options.DisableAutoSummarize,
@@ -1588,7 +1690,7 @@ func (c *coordinator) buildAgentWithModels(ctx context.Context, ready *errgroup.
 		FoldTurns:              foldTurns,
 		FoldSegments:           foldSegments,
 		Interactive:            c.interactive,
-		AdvisorModel:           c.advisorModelFn(sessionModels, c.cfg.Config().Options),
+		AdvisorModel:           c.advisorModelFn(c.cfg.Config().Options),
 		LSPManager:             c.lspManager,
 		EdgeStore:              c.edgeStore,
 		EdgeStats:              c.edgeStats,
@@ -1619,7 +1721,7 @@ func (c *coordinator) buildAgentWithModels(ctx context.Context, ready *errgroup.
 	if !isSubAgent {
 		summary := models().Small // fallback to small when slot absent
 		if sel, ok := c.cfg.Config().Models[config.SelectedModelTypeSummary]; ok {
-			if m, err := c.buildModel(ctx, config.SelectedModelTypeSummary, true); err == nil {
+			if m, err := c.selectionModel(sel, true); err == nil {
 				summary = m
 			} else {
 				slog.Warn("Failed to resolve configured summary model, using small",
@@ -1672,7 +1774,7 @@ func (c *coordinator) buildAgentWithModels(ctx context.Context, ready *errgroup.
 	})
 
 	ready.Go(func() error {
-		tools, err := c.buildTools(initCtx, agent, isSubAgent, func() Model { return models().Large })
+		tools, err := c.buildTools(initCtx, agent, isSubAgent)
 		if err != nil {
 			return err
 		}
@@ -1688,10 +1790,14 @@ func (c *coordinator) buildAgentWithModels(ctx context.Context, ready *errgroup.
 // reports back: a TUI can receive a subagent's report as a later turn, a
 // headless run exits before one could arrive, so delegation blocks there and
 // detaches here. Subagents get neither, since they can neither fan out nor
-// ask questions.
+// ask questions. LSP tools exist only while LSP is configured or automatic.
 func (c *coordinator) effectiveToolNames(agentCfg config.Agent, isSubAgent bool) []string {
 	return slices.DeleteFunc(slices.Clone(agentCfg.AllowedTools), func(name string) bool {
 		switch name {
+		case tools.DiagnosticsToolName, tools.ReferencesToolName, tools.LSPRestartToolName,
+			tools.SymbolsToolName, tools.DefinitionToolName, tools.CallHierarchyToolName,
+			tools.RenameToolName, tools.ReplaceSymbolToolName:
+			return !c.lspEnabled()
 		case tools.QuestionToolName:
 			return isSubAgent || !c.interactive
 		case AgentToolName:
@@ -1703,9 +1809,14 @@ func (c *coordinator) effectiveToolNames(agentCfg config.Agent, isSubAgent bool)
 	})
 }
 
-// buildTools builds an agent's tools. parentModel reports the model the
-// agent runs on, which a dispatched subagent inherits.
-func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubAgent bool, parentModel func() Model) ([]fantasy.AgentTool, error) {
+// lspEnabled reports whether LSPs are configured or auto_lsp is on (nil or true).
+func (c *coordinator) lspEnabled() bool {
+	cfg := c.cfg.Config()
+	return len(cfg.LSP) > 0 || cfg.Options.AutoLSP == nil || *cfg.Options.AutoLSP
+}
+
+// buildTools builds an agent's tools.
+func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubAgent bool) ([]fantasy.AgentTool, error) {
 	allowed := c.effectiveToolNames(agent, isSubAgent)
 
 	var allTools []fantasy.AgentTool
@@ -1717,14 +1828,14 @@ func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubA
 		allTools = append(allTools, agentTool)
 	}
 	if slices.Contains(allowed, AgentDispatchToolName) {
-		dispatchTool, err := c.agentDispatchTool(ctx, agent.ID, parentModel)
+		dispatchTool, err := c.agentDispatchTool(ctx, agent.ID)
 		if err != nil {
 			return nil, err
 		}
 		allTools = append(allTools, dispatchTool)
 	}
 	if slices.Contains(allowed, AgentSendToolName) {
-		allTools = append(allTools, c.agentSendTool(parentModel))
+		allTools = append(allTools, c.agentSendTool())
 	}
 	if slices.Contains(allowed, AgentStatusToolName) {
 		allTools = append(allTools, c.agentStatusTool())
@@ -1751,13 +1862,18 @@ func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubA
 
 	logFile := filepath.Join(c.cfg.Config().Options.DataDirectory, "logs", "crush.log")
 
+	jobs := tools.NewBackgroundJobs(c.shellOwner, c.sessions, c.roots)
+	if c.interactive && !isSubAgent {
+		jobs = jobs.WithReports(c.reportJob)
+	}
 	allTools = append(
 		allTools,
-		tools.NewBashTool(c.lspManager, c.permissions, c.cfg.WorkingDir(), c.cfg.Config().Options.DataDirectory, c.cfg.Config().Options.Attribution, modelID, c.cfg.Config().Options.GetMaxBackgroundJobs(), c.cfg.Config().Options.GetCoreutils(), c.cfg.Config().Permissions, c.shellOwner, c.cmdlog, c.toolProgress),
+		tools.NewBashTool(c.lspManager, c.permissions, c.cfg.WorkingDir(), c.cfg.Config().Options.DataDirectory, c.cfg.Config().Options.Attribution, modelID, c.cfg.Config().Options.GetMaxBackgroundJobs(), c.cfg.Config().Options.GetCoreutils(), c.cfg.Config().Permissions, jobs, c.cmdlog, c.toolProgress),
 		tools.NewCrushInfoTool(c.cfg, c.lspManager, c.allSkills, c.activeSkills, c.skillTracker),
 		tools.NewCrushLogsTool(logFile),
-		tools.NewJobOutputTool(c.cfg.Config().Options.DataDirectory, c.cmdlog, c.toolProgress),
-		tools.NewJobKillTool(c.cmdlog),
+		tools.NewJobOutputTool(c.cfg.Config().Options.DataDirectory, jobs, c.cmdlog, c.toolProgress),
+		tools.NewJobKillTool(jobs, c.cmdlog),
+		tools.NewJobListTool(jobs),
 		tools.NewDownloadTool(c.permissions, c.cfg.WorkingDir(), nil),
 		tools.NewEditTool(c.permissions, c.history, c.filetracker, c.cfg.WorkingDir()),
 		tools.NewMultiEditTool(c.permissions, c.history, c.filetracker, c.cfg.WorkingDir()),
@@ -1798,20 +1914,19 @@ func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubA
 		allTools = append(allTools, tools.NewMapTool(c.cfg))
 	}
 
-	// Add LSP tools if user has configured LSPs or auto_lsp is enabled (nil or true).
-	if len(c.cfg.Config().LSP) > 0 || c.cfg.Config().Options.AutoLSP == nil || *c.cfg.Config().Options.AutoLSP {
-		allTools = append(
-			allTools,
-			tools.NewDiagnosticsTool(c.lspManager),
-			tools.NewReferencesTool(c.lspManager),
-			tools.NewLSPRestartTool(c.lspManager),
-			tools.NewSymbolsTool(c.lspManager),
-			tools.NewDefinitionTool(c.lspManager),
-			tools.NewCallHierarchyTool(c.lspManager),
-			tools.NewRenameTool(c.lspManager, c.permissions, c.history, c.filetracker),
-			tools.NewReplaceSymbolTool(c.lspManager, c.permissions, c.history, c.filetracker),
-		)
-	}
+	// LSP tools are attached unconditionally here and gated by name in
+	// effectiveToolNames, so a restart without LSPs drops them there.
+	allTools = append(
+		allTools,
+		tools.NewDiagnosticsTool(c.lspManager),
+		tools.NewReferencesTool(c.lspManager),
+		tools.NewLSPRestartTool(c.lspManager),
+		tools.NewSymbolsTool(c.lspManager),
+		tools.NewDefinitionTool(c.lspManager),
+		tools.NewCallHierarchyTool(c.lspManager),
+		tools.NewRenameTool(c.lspManager, c.permissions, c.history, c.filetracker),
+		tools.NewReplaceSymbolTool(c.lspManager, c.permissions, c.history, c.filetracker),
+	)
 
 	if len(c.cfg.Config().MCP) > 0 {
 		allTools = append(
@@ -1907,20 +2022,6 @@ func partitionToolsForCacheStability(all []fantasy.AgentTool) []fantasy.AgentToo
 	return append(builtinTools, mcpTools...)
 }
 
-// buildModel builds the model selected for one slot from the live config.
-// isSubAgent marks requests as agent-initiated for providers that bill on it.
-func (c *coordinator) buildModel(ctx context.Context, slot config.SelectedModelType, isSubAgent bool) (Model, error) {
-	modelCfg, ok := c.cfg.Config().Models[slot]
-	if !ok {
-		return Model{}, fmt.Errorf("%s %w", slot, errModelNotSelected)
-	}
-	model, err := c.buildModelFromSelection(ctx, modelCfg, isSubAgent)
-	if err != nil {
-		return Model{}, fmt.Errorf("model %q: %w", slot, err)
-	}
-	return model, nil
-}
-
 // buildModelFromSelection builds the model for an explicit selection,
 // rather than one of the configured slots. Per-dispatch and session
 // model overrides go through here, so an override gets everything a
@@ -1974,6 +2075,7 @@ func (c *coordinator) buildModelFromSelection(ctx context.Context, modelCfg conf
 		FlatRate:              providerCfg.FlatRate,
 		OAuth:                 providerCfg.OAuthToken != nil,
 		ProviderName:          providerCfg.Name,
+		SystemPromptPrefix:    providerCfg.SystemPromptPrefix,
 		SessionAffinityHeader: providerCfg.SessionAffinityHeader,
 	}, nil
 }
@@ -1985,10 +2087,19 @@ func (c *coordinator) hyperAPIKey() string {
 	return config.ResolveHyperAPIKey(c.cfg.Config())
 }
 
-func (c *coordinator) buildAnthropicProvider(baseURL, apiKey string, headers map[string]string, providerID string) (fantasy.Provider, error) {
+func (c *coordinator) buildAnthropicProvider(baseURL, apiKey string, headers map[string]string, providerID string, isSubAgent bool) (fantasy.Provider, error) {
 	var opts []anthropic.Option
+	var httpClient *http.Client
 
 	switch {
+	case providerID == string(catwalk.InferenceProviderCopilot):
+		// Copilot's Messages endpoint authenticates with a bearer token and
+		// derives billing from the X-Initiator header, which the Copilot
+		// client sets.
+		// NOTE: Prevent the SDK from picking up the API key from env.
+		os.Setenv("ANTHROPIC_API_KEY", "")
+		headers["Authorization"] = "Bearer " + apiKey
+		httpClient = copilot.NewClient(isSubAgent, c.cfg.Config().Options.Debug)
 	case strings.HasPrefix(apiKey, "Bearer "):
 		// NOTE: Prevent the SDK from picking up the API key from env.
 		os.Setenv("ANTHROPIC_API_KEY", "")
@@ -2010,8 +2121,7 @@ func (c *coordinator) buildAnthropicProvider(baseURL, apiKey string, headers map
 		opts = append(opts, anthropic.WithBaseURL(baseURL))
 	}
 
-	var httpClient *http.Client
-	if c.cfg.Config().Options.Debug {
+	if httpClient == nil && c.cfg.Config().Options.Debug {
 		httpClient = log.NewHTTPClient()
 	}
 	opts = append(opts, anthropic.WithHTTPClient(instrumentedHTTPClient(httpClient)))
@@ -2285,7 +2395,7 @@ func (c *coordinator) buildProvider(providerCfg config.ProviderConfig, model con
 		// prefix the chat completions and responses endpoints use.
 		if wireType == catwalk.TypeMessages {
 			baseURL = strings.TrimSuffix(baseURL, "/v1")
-			return c.buildAnthropicProvider(baseURL, apiKey, headers, providerCfg.ID)
+			return c.buildAnthropicProvider(baseURL, apiKey, headers, providerCfg.ID, isSubAgent)
 		}
 		return c.buildOpenaiCompatProvider(baseURL, apiKey, headers, providerCfg.ExtraBody, providerCfg.ID, isSubAgent, wireType)
 	case string(catwalk.InferenceProviderOpenAI):
@@ -2305,7 +2415,7 @@ func (c *coordinator) buildProvider(providerCfg config.ProviderConfig, model con
 
 	switch wireType {
 	case catwalk.TypeMessages:
-		return c.buildAnthropicProvider(baseURL, apiKey, headers, providerCfg.ID)
+		return c.buildAnthropicProvider(baseURL, apiKey, headers, providerCfg.ID, isSubAgent)
 	case catwalk.TypeResponses:
 		return c.buildOpenaiProvider(baseURL, apiKey, headers, providerCfg.OAuthToken, wireType)
 	case catwalk.TypeCompletions, catwalk.Type(hyper.Name):
@@ -2372,6 +2482,7 @@ func (c *coordinator) Cancel(sessionID string) {
 func (c *coordinator) CancelAll() {
 	c.currentAgent().CancelAll()
 	c.stopAllDispatched(stopForShutdown, 5*time.Second)
+	c.stopBackgroundRefreshes(backgroundRefreshShutdownWait)
 }
 
 func (c *coordinator) ClearQueue(sessionID string) {
@@ -2410,155 +2521,6 @@ func (c *coordinator) IsSessionBusy(sessionID string) bool {
 	return c.subSessionBusy(sessionID)
 }
 
-// SetSessionModelOverride builds the selected model and pins it for
-// the session. The entry is consulted by the models() resolver each
-// agent carries, so the override applies from the next run — an
-// in-flight run keeps the model it started with.
-func (c *coordinator) SetSessionModelOverride(ctx context.Context, sessionID string, model config.SelectedModel) error {
-	if c.modelOverrides == nil {
-		return errors.New("session model overrides unavailable")
-	}
-	built, err := c.buildModelFromSelection(ctx, model, false)
-	if err != nil {
-		return err
-	}
-	c.modelOverrideMu.Lock()
-	if c.modelOverrideGen == nil {
-		c.modelOverrideGen = make(map[string]uint64)
-	}
-	c.modelOverrides.Set(sessionID, built)
-	c.modelOverrideGen[sessionID]++
-	c.modelOverrideMu.Unlock()
-	return nil
-}
-
-func (c *coordinator) ClearSessionModelOverride(sessionID string) {
-	if c.modelOverrides == nil {
-		return
-	}
-	c.modelOverrideMu.Lock()
-	if c.modelOverrideGen == nil {
-		c.modelOverrideGen = make(map[string]uint64)
-	}
-	c.modelOverrides.Del(sessionID)
-	c.modelOverrideGen[sessionID]++
-	c.modelOverrideMu.Unlock()
-}
-
-// sessionModels wraps a shared model source with per-session
-// override resolution: a session that pins its large slot wins over
-// both the shared selection and an agent pin. Small (and summary)
-// stay shared regardless. Sub-agent model sets skip overrides
-// entirely — a pinned override builds with isSubAgent=false, which
-// would mis-attribute billing for providers that flag it.
-//
-// Known limitation: SystemPromptPrefix is bound to the base large
-// provider at agent construction, so a session override that swaps
-// providers keeps the base provider's prefix (and vice versa, an
-// attribution prefix could leak to a provider that shouldn't carry
-// it). Most prefixes are empty; per-run prefix resolution is a
-// possible follow-up.
-func (c *coordinator) sessionModels(base func() ModelSet, isSubAgent bool) func(string) ModelSet {
-	return func(sessionID string) ModelSet {
-		s := base()
-		if sessionID != "" && !isSubAgent {
-			if override, ok := c.sessionModelOverride(sessionID); ok {
-				s.Large = override
-			}
-		}
-		return s
-	}
-}
-
-// effectiveSessionModel resolves the model a run on sessionID actually
-// uses: the session's pinned override when one applies, else the
-// agent's current model. Coordinator entry points must pin this —
-// not the session-unaware agent.Model() — into SessionAgentCall, or a
-// persisted session override never reaches the run.
-func (c *coordinator) effectiveSessionModel(agent SessionAgent, sessionID string) Model {
-	if override, ok := c.sessionModelOverride(sessionID); ok {
-		return override
-	}
-	return agent.Model()
-}
-
-// sessionModelOverride resolves a session's pinned large model,
-// rehydrating the in-memory map from the persisted session row on a
-// miss — a restarted process finds overrides set before it died
-// without a startup scan. A hit of Model{} is the cached "no
-// override" verdict; ok reports whether an override actually applies.
-func (c *coordinator) sessionModelOverride(sessionID string) (Model, bool) {
-	// A nil map means this coordinator carries no override support
-	// (test fixtures and partial constructions) — every session
-	// resolves the shared selection.
-	if c.modelOverrides == nil {
-		return Model{}, false
-	}
-	override, ok := c.modelOverrides.Get(sessionID)
-	if ok {
-		return override, override.Model != nil
-	}
-	// Capture the generation before the store read: a Set/Clear
-	// landing between the read and the publish below bumps it, and
-	// the recheck discards our now-stale row.
-	c.modelOverrideMu.Lock()
-	gen := c.modelOverrideGen[sessionID]
-	c.modelOverrideMu.Unlock()
-	sess, err := c.sessions.Get(context.Background(), sessionID)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			// Session is gone — tombstone it like the permission
-			// path does instead of re-reading the row on every
-			// models() call.
-			c.modelOverrideMu.Lock()
-			if _, ok := c.modelOverrides.Get(sessionID); !ok {
-				c.modelOverrides.Set(sessionID, Model{})
-			}
-			c.modelOverrideMu.Unlock()
-			return Model{}, false
-		}
-		// Transient failure — retry next time rather than pin the
-		// shared selection until restart.
-		return Model{}, false
-	}
-	// Resolve the verdict off the mutex: store reads and model builds
-	// are too slow to hold it across. The publish section below
-	// rechecks under modelOverrideMu so a SetSessionModelOverride pin
-	// that landed during the read is never clobbered.
-	verdict := Model{}
-	if len(sess.ModelOverride) > 0 {
-		var sel config.SelectedModel
-		if err := json.Unmarshal(sess.ModelOverride, &sel); err != nil {
-			slog.Error("Failed to unmarshal persisted session model override",
-				"session_id", sessionID, "error", err)
-		} else if built, err := c.buildModelFromSelection(context.Background(), sel, false); err != nil {
-			slog.Error("Failed to build persisted session model override",
-				"session_id", sessionID,
-				"provider", sel.Provider,
-				"model", sel.Model,
-				"error", err)
-		} else {
-			verdict = built
-		}
-	}
-	c.modelOverrideMu.Lock()
-	defer c.modelOverrideMu.Unlock()
-	if override, ok := c.modelOverrides.Get(sessionID); ok {
-		// A writer landed while we were reading — keep its entry.
-		return override, override.Model != nil
-	}
-	if c.modelOverrideGen[sessionID] != gen {
-		// A Set/Clear interleaved with the store read — the verdict
-		// may describe the row before it. The map holds the final
-		// writer's state and it's empty, so the writer was a Clear:
-		// seed the no-override marker (the row is NULL).
-		c.modelOverrides.Set(sessionID, Model{})
-		return Model{}, false
-	}
-	c.modelOverrides.Set(sessionID, verdict)
-	return verdict, verdict.Model != nil
-}
-
 func (c *coordinator) SetHostContext(hc proto.HostContext) { c.hostContext.Set(hc) }
 
 func (c *coordinator) HostContext() proto.HostContext { return c.hostContext.Get() }
@@ -2575,22 +2537,22 @@ func (c *coordinator) UpdateModels(ctx context.Context) error {
 	c.cfg.RefetchOpenAIChatGPTModels(ctx)
 	c.cfg.RefetchGrokModels(ctx)
 
+	// Callers may have changed a credential in place.
+	if err := c.rebuildModels(ctx); err != nil {
+		return err
+	}
 	agent, name := c.activeAgent()
 	return c.updateAgentModels(ctx, agent, name)
 }
 
-// updateAgentModels rebuilds the shared models and the given agent's tools
-// from the current config.
+// updateAgentModels rebuilds the given agent's tools from the current
+// config. Models refresh on their own when the config moves.
 func (c *coordinator) updateAgentModels(ctx context.Context, agent SessionAgent, name string) error {
 	agentCfg, ok := c.cfg.Config().Agents[name]
 	if !ok {
 		return fmt.Errorf("%w: %s", errMainAgentNotFound, name)
 	}
 
-	// Rebuild the shared models so they reflect the latest config.
-	if err := c.rebuildModels(ctx); err != nil {
-		return err
-	}
 	// A rebuild can change what's buildable — a provider added since a
 	// session's override last failed to build. Drop the cached "no
 	// override" verdicts so persisted rows re-evaluate against the new
@@ -2598,7 +2560,7 @@ func (c *coordinator) updateAgentModels(ctx context.Context, agent SessionAgent,
 	if c.modelOverrides != nil {
 		c.modelOverrideMu.Lock()
 		for sessionID, m := range c.modelOverrides.Seq2() {
-			if m.Model == nil {
+			if m.Model == "" {
 				c.modelOverrides.Del(sessionID)
 			}
 		}
@@ -2609,7 +2571,7 @@ func (c *coordinator) updateAgentModels(ctx context.Context, agent SessionAgent,
 	// the primary agent — the summary model is auxiliary.
 	cfg := c.cfg.Config()
 	if sel, ok := cfg.Models[config.SelectedModelTypeSummary]; ok {
-		summary, err := c.buildModel(ctx, config.SelectedModelTypeSummary, true)
+		summary, err := c.selectionModel(sel, true)
 		if err != nil {
 			c.logSummaryFailureOnce(sel, err)
 		} else {
@@ -2618,11 +2580,12 @@ func (c *coordinator) updateAgentModels(ctx context.Context, agent SessionAgent,
 		}
 	} else {
 		// Summary slot absent — fall back to small (existing behavior).
-		c.summaryModel.Set(c.models.Get().small)
+		small, _ := c.slotModel(config.SelectedModelTypeSmall, true)
+		c.summaryModel.Set(small)
 		c.clearSummaryFailure()
 	}
 
-	tools, err := c.buildTools(ctx, agentCfg, false, agent.Model)
+	tools, err := c.buildTools(ctx, agentCfg, false)
 	if err != nil {
 		return err
 	}
@@ -2669,7 +2632,7 @@ func (c *coordinator) clearSummaryFailure() {
 func (c *coordinator) UpdateSummaryModel(ctx context.Context) error {
 	cfg := c.cfg.Config()
 	if sel, ok := cfg.Models[config.SelectedModelTypeSummary]; ok {
-		summary, err := c.buildModel(ctx, config.SelectedModelTypeSummary, true)
+		summary, err := c.selectionModel(sel, true)
 		if err != nil {
 			return fmt.Errorf("summary model %s/%s: %w", sel.Provider, sel.Model, err)
 		}
@@ -2679,7 +2642,7 @@ func (c *coordinator) UpdateSummaryModel(ctx context.Context) error {
 	}
 	// Slot absent — fall back to the configured small model only.
 	if _, ok := cfg.Models[config.SelectedModelTypeSmall]; ok {
-		small, err := c.buildModel(ctx, config.SelectedModelTypeSmall, true)
+		small, err := c.slotModel(config.SelectedModelTypeSmall, true)
 		if err != nil {
 			// Small model also invalid — preserve the current live
 			// summary model rather than failing. Return nil since
@@ -2703,7 +2666,10 @@ func (c *coordinator) QueuedPromptsList(sessionID string) []string {
 
 func (c *coordinator) Summarize(ctx context.Context, sessionID string) error {
 	agent := c.currentAgent()
-	model := c.effectiveSessionModel(agent, sessionID)
+	model, err := c.modelForSession(ctx, sessionID)
+	if err != nil {
+		return err
+	}
 	providerCfg, ok := c.cfg.Config().Providers.Get(model.ModelCfg.Provider)
 	if !ok {
 		return errModelProviderNotConfigured
@@ -2729,13 +2695,154 @@ func (c *coordinator) GenerateTitle(ctx context.Context, sessionID, prompt strin
 	agent.GenerateTitle(ctx, sessionID, prompt)
 }
 
-// refreshTokenIfExpired proactively refreshes the OAuth token if it has expired.
+// refreshTokenIfExpired brings the OAuth credential up to date before a
+// turn uses it.
+//
+// It reconciles with disk first, then renews: early and in the background
+// when the token is merely nearing its deadline, and inline only once it
+// has crossed it.
+//
+// Every outcome is logged. A turn that should have refreshed and did not
+// looks exactly like one that had nothing to do, so without the skip line
+// there is no way to tell a broken expiry check from a healthy token.
 func (c *coordinator) refreshTokenIfExpired(ctx context.Context, providerCfg config.ProviderConfig) error {
-	if providerCfg.OAuthToken == nil || !providerCfg.OAuthToken.IsExpired() {
+	if providerCfg.OAuthToken == nil {
 		return nil
 	}
-	slog.Debug("Token needs to be refreshed", "provider", providerCfg.ID)
-	return c.refreshOAuth2Token(ctx, providerCfg)
+
+	// Disk is the authority on which credential is current, since a peer
+	// may have rotated ours away while this session sat idle. Reconcile
+	// before judging expiry so the decision is made against the live
+	// token rather than against a snapshot from hours ago.
+	if adopted, err := c.cfg.AdoptNewerDiskToken(config.ScopeGlobal, providerCfg.ID); err != nil {
+		slog.Warn("Failed to reconcile the OAuth token with disk",
+			"provider", providerCfg.ID, "error", err)
+	} else if adopted {
+		if current, ok := c.cfg.Config().Providers.Get(providerCfg.ID); ok {
+			providerCfg = current
+		}
+		if err := c.rebuildModels(ctx); err != nil {
+			return err
+		}
+	}
+
+	token := providerCfg.OAuthToken
+	if token.IsExpired() {
+		slog.Info("OAuth token expired, refreshing before the turn",
+			"provider", providerCfg.ID,
+			"refresh_token", token.Fingerprint(),
+			"expires_in_s", token.ExpiresInSeconds())
+		return c.refreshOAuth2Token(ctx, providerCfg)
+	}
+
+	if token.ShouldRefreshAhead() {
+		c.refreshOAuth2TokenAhead(ctx, providerCfg)
+		return nil
+	}
+
+	slog.Debug("OAuth token still valid, not refreshing",
+		"provider", providerCfg.ID,
+		"refresh_token", token.Fingerprint(),
+		"expires_in_s", token.ExpiresInSeconds())
+	return nil
+}
+
+// refreshOAuth2TokenAhead renews a credential that is nearing its deadline
+// without making the turn wait for it. The current token is still good, so
+// a failure here costs nothing: the turn proceeds, and if the renewal never
+// lands the inline path picks it up once the token actually expires.
+//
+// The work is detached from the turn's context so that finishing or
+// cancelling the turn does not abort an exchange already in flight, since
+// abandoning one halfway is how a rotated token gets lost. At most one
+// renewal per provider runs at a time, none start once shutdown has begun,
+// and shutdown waits for the ones running to save their result.
+func (c *coordinator) refreshOAuth2TokenAhead(ctx context.Context, providerCfg config.ProviderConfig) {
+	c.bgRefreshMu.Lock()
+	if c.bgRefreshClosed || c.bgRefreshInFlight[providerCfg.ID] {
+		c.bgRefreshMu.Unlock()
+		return
+	}
+	if c.bgRefreshInFlight == nil {
+		c.bgRefreshInFlight = make(map[string]bool)
+	}
+	if c.bgRefreshCtx == nil {
+		c.bgRefreshCtx, c.bgRefreshCancel = context.WithCancel(context.Background())
+	}
+	shutdownCtx := c.bgRefreshCtx
+	c.bgRefreshInFlight[providerCfg.ID] = true
+	c.bgRefreshes.Add(1)
+	c.bgRefreshMu.Unlock()
+
+	token := providerCfg.OAuthToken
+	slog.Info("OAuth token nearing expiry, refreshing ahead of the turn",
+		"provider", providerCfg.ID,
+		"refresh_token", token.Fingerprint(),
+		"expires_in_s", token.ExpiresInSeconds())
+
+	// Detached from the turn, but cancelled when shutdown begins. The store
+	// checks this context while waiting for the refresh lock and right
+	// before the exchange; once an exchange has started it runs to
+	// completion regardless, and shutdown waits for it.
+	detached, cancel := context.WithTimeout(context.WithoutCancel(ctx), aheadRefreshTimeout)
+	stopOnShutdown := context.AfterFunc(shutdownCtx, cancel)
+	go func() {
+		defer func() {
+			stopOnShutdown()
+			cancel()
+			c.bgRefreshMu.Lock()
+			delete(c.bgRefreshInFlight, providerCfg.ID)
+			c.bgRefreshMu.Unlock()
+			c.bgRefreshes.Done()
+		}()
+		refresh := c.refreshAhead
+		if refresh == nil {
+			refresh = func(ctx context.Context, providerID string) error {
+				return c.cfg.RefreshOAuthToken(ctx, config.ScopeGlobal, providerID)
+			}
+		}
+		if err := refresh(detached, providerCfg.ID); err != nil {
+			slog.Warn("Ahead-of-time OAuth refresh failed; continuing with the current token",
+				"provider", providerCfg.ID, "error", err)
+			return
+		}
+		// Rebuild only when the credential actually changed. A refresh
+		// that found the token just issued leaves it as it was.
+		if live, ok := c.cfg.Config().Providers.Get(providerCfg.ID); ok &&
+			live.OAuthToken != nil && live.OAuthToken.AccessToken == token.AccessToken {
+			return
+		}
+		if err := c.rebuildModels(detached); err != nil {
+			slog.Warn("Failed to rebuild models after ahead-of-time OAuth refresh",
+				"provider", providerCfg.ID, "error", err)
+		}
+	}()
+}
+
+// stopBackgroundRefreshes stops new ahead-of-time OAuth renewals from
+// starting, cancels those that have not reached the provider yet, and
+// waits up to timeout for those whose exchange is in flight. An exchange that
+// has reached the provider has already retired the refresh token it
+// spent, so exiting before its replacement is saved would leave the next
+// start holding a credential the provider has forgotten.
+func (c *coordinator) stopBackgroundRefreshes(timeout time.Duration) {
+	c.bgRefreshMu.Lock()
+	c.bgRefreshClosed = true
+	if c.bgRefreshCancel != nil {
+		c.bgRefreshCancel()
+	}
+	c.bgRefreshMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		c.bgRefreshes.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		slog.Warn("Shutting down with an OAuth refresh still in flight", "waited", timeout)
+	}
 }
 
 // retryAfterUnauthorized attempts to refresh credentials after an auth error
@@ -2743,21 +2850,35 @@ func (c *coordinator) refreshTokenIfExpired(ctx context.Context, providerCfg con
 // refresh token is revoked, and for Bedrock providers whose AWS SSO session
 // has expired, it triggers interactive re-authentication and blocks until the
 // user completes it (or the context is cancelled).
-func (c *coordinator) retryAfterUnauthorized(ctx context.Context, providerCfg config.ProviderConfig) error {
+//
+// rejected is the OAuth token the refused request was sent with, if known.
+func (c *coordinator) retryAfterUnauthorized(ctx context.Context, providerCfg config.ProviderConfig, rejected *oauth.Token) error {
 	switch {
 	case providerCfg.OAuthToken != nil:
 		slog.Debug("Received 401. Refreshing token and retrying", "provider", providerCfg.ID)
-		if err := c.refreshOAuth2Token(ctx, providerCfg); err != nil {
+		if err := c.refreshRejectedOAuth2Token(ctx, providerCfg, rejected); err != nil {
 			// If the refresh token was revoked, trigger interactive
 			// re-auth and wait for the user to complete it.
 			var exchangeErr *oauth.TokenExchangeError
-			if c.notify != nil && errors.As(err, &exchangeErr) && exchangeErr.IsRefreshTokenRevoked() {
-				slog.Info("Refresh token revoked, waiting for re-authentication", "provider", providerCfg.ID)
-				c.notify.Publish(pubsub.CreatedEvent, notify.Notification{
-					Type:       notify.TypeReAuthenticate,
-					ProviderID: providerCfg.ID,
-				})
-				return c.waitForInteractiveReauth(ctx, providerCfg.ID)
+			if errors.As(err, &exchangeErr) && exchangeErr.IsRefreshTokenRevoked() {
+				// A rejected exchange also happens when a peer rotated
+				// the family and its replacement had not reached disk
+				// yet, which is indistinguishable from revocation here.
+				// Look once more before spending the user's attention.
+				if adopted, adoptErr := c.cfg.AdoptPeerRefreshedToken(ctx, config.ScopeGlobal, providerCfg.ID); adoptErr != nil {
+					slog.Warn("Failed to look for a token refreshed by another session",
+						"provider", providerCfg.ID, "error", adoptErr)
+				} else if adopted {
+					return c.rebuildModels(ctx)
+				}
+				if c.notify != nil {
+					slog.Info("Refresh token revoked, waiting for re-authentication", "provider", providerCfg.ID)
+					c.notify.Publish(pubsub.CreatedEvent, notify.Notification{
+						Type:       notify.TypeReAuthenticate,
+						ProviderID: providerCfg.ID,
+					})
+					return c.waitForInteractiveReauth(ctx, providerCfg.ID)
+				}
 			}
 			return err
 		}
@@ -2824,13 +2945,32 @@ func (c *coordinator) makeAuthRefreshCallback(providerCfg config.ProviderConfig)
 		providerCfg.AWSAuthRefresh == "" {
 		return nil
 	}
+	// The callback is built just before the request goes out, so the live
+	// token now is the one a 401 will have refused. Remembering it lets a
+	// burst of refusals renew once instead of once each.
+	var rejected *oauth.Token
+	if live, ok := c.cfg.Config().Providers.Get(providerCfg.ID); ok {
+		rejected = live.OAuthToken
+	}
 	return func(ctx context.Context, _ *fantasy.ProviderError) error {
-		return c.retryAfterUnauthorized(ctx, providerCfg)
+		return c.retryAfterUnauthorized(ctx, providerCfg, rejected)
 	}
 }
 
+// refreshOAuth2Token renews an expired OAuth credential and rebuilds the
+// models so the next request carries it.
 func (c *coordinator) refreshOAuth2Token(ctx context.Context, providerCfg config.ProviderConfig) error {
 	if err := c.cfg.RefreshOAuthToken(ctx, config.ScopeGlobal, providerCfg.ID); err != nil {
+		slog.Error("Failed to refresh expired OAuth token", "provider", providerCfg.ID, "error", err)
+		return err
+	}
+	return c.rebuildModels(ctx)
+}
+
+// refreshRejectedOAuth2Token renews an OAuth credential the provider just
+// refused, unless it was already replaced since, and rebuilds the models.
+func (c *coordinator) refreshRejectedOAuth2Token(ctx context.Context, providerCfg config.ProviderConfig, rejected *oauth.Token) error {
+	if err := c.cfg.RefreshRejectedOAuthToken(ctx, config.ScopeGlobal, providerCfg.ID, rejected); err != nil {
 		slog.Error("Failed to refresh OAuth token after 401 error", "provider", providerCfg.ID, "error", err)
 		return err
 	}

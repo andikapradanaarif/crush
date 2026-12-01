@@ -18,6 +18,7 @@ import (
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/util"
 	uv "github.com/charmbracelet/ultraviolet"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // ModelType represents the type of model to select.
@@ -184,10 +185,7 @@ func newModelsInternal(
 		key.WithKeys("ctrl+e"),
 		key.WithHelp("ctrl+e", "edit"),
 	)
-	m.keyMap.UpDown = key.NewBinding(
-		key.WithKeys("up", "down"),
-		key.WithHelp("↑/↓", "choose"),
-	)
+	m.keyMap.UpDown = upDownKey("choose")
 	m.keyMap.Next = key.NewBinding(
 		key.WithKeys("down", "ctrl+n"),
 		key.WithHelp("↓", "next item"),
@@ -197,6 +195,8 @@ func newModelsInternal(
 		key.WithHelp("↑", "previous item"),
 	)
 	m.keyMap.Close = CloseKey
+	// Onboarding cannot be left before a model is chosen.
+	m.keyMap.Close.SetEnabled(!isOnboarding)
 
 	// A stale catalog must not keep this dialog from opening: it is the
 	// only way for the user to choose a model.
@@ -363,8 +363,18 @@ func (m *Models) Cursor() *tea.Cursor {
 	return InputCursor(m.com.Styles, m.input.Cursor())
 }
 
-// modelTypeRadioView returns the radio view for model type selection.
-func (m *Models) modelTypeRadioView() string {
+// modelTypeRadioView returns the radio view for model type selection,
+// using the short "Large"/"Small" labels when the full ones would not fit
+// beside the title in width columns.
+func (m *Models) modelTypeRadioView(width int) string {
+	full := m.renderModelTypeRadio(ModelTypeLarge.String(), ModelTypeSmall.String())
+	if lipgloss.Width(full) <= width {
+		return full
+	}
+	return m.renderModelTypeRadio("Large", "Small")
+}
+
+func (m *Models) renderModelTypeRadio(largeLabel, smallLabel string) string {
 	t := m.com.Styles
 	textStyle := t.Radio.Label
 	largeRadioStyle := t.Radio.Off
@@ -379,56 +389,49 @@ func (m *Models) modelTypeRadioView() string {
 	smallRadio := smallRadioStyle.Padding(0, 1).Render()
 
 	return fmt.Sprintf("%s%s  %s%s",
-		largeRadio, textStyle.Render(ModelTypeLarge.String()),
-		smallRadio, textStyle.Render(ModelTypeSmall.String()))
+		largeRadio, textStyle.Render(largeLabel),
+		smallRadio, textStyle.Render(smallLabel))
+}
+
+// basePlaceholder returns the untruncated input placeholder.
+func (m *Models) basePlaceholder() string {
+	if m.isOnboarding {
+		return onboardingModelInputPlaceholder
+	}
+	return m.modelType.Placeholder()
 }
 
 // Draw implements [Dialog].
 func (m *Models) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	t := m.com.Styles
-	width := max(0, min(defaultModelsDialogMaxWidth, area.Dx()-t.Dialog.View.GetHorizontalBorderSize()))
-	height := max(0, min(defaultDialogHeight, area.Dy()-t.Dialog.View.GetVerticalBorderSize()))
+	f := newPickerFrame(t, area, defaultModelsDialogMaxWidth, defaultDialogHeight, &m.input, &m.help, m)
+	// Ellipsize the placeholder instead of letting it cut off mid-word.
+	m.input.Placeholder = ansi.Truncate(m.basePlaceholder(), f.inputWidth, "…")
 	if m.isOnboarding {
-		height = max(0, area.Dy()-t.Dialog.View.GetVerticalBorderSize()-
+		// Onboarding has no title or frame and sits below the logo.
+		f.IsOnboarding = true
+		f.height = max(0, area.Dy()-t.Dialog.View.GetVerticalBorderSize()-
 			onboardingLogoHeight-onboardingTopGap(area.Dy()))
-	}
-	innerWidth := width - t.Dialog.View.GetHorizontalFrameSize()
-	m.input.SetWidth(dialogInputTextWidth(t, m.input, innerWidth))
-
-	listHeight, listTotalHeight, _ := sizeDialogList(t, m.list, innerWidth, height)
-
-	rc := NewRenderContext(t, width)
-	if m.summaryMode {
-		rc.Title = "Switch Summary Model"
+		f.AddPart(t.Dialog.PrimaryText.Render("To start, let's choose a provider and model."))
+	} else if m.summaryMode {
+		f.Title = "Switch Summary Model"
 	} else {
-		rc.Title = "Switch Model"
+		f.Title = "Switch Model"
+		const titleGap = 1
+		f.TitleInfo = m.modelTypeRadioView(f.innerWidth - t.Dialog.Title.GetHorizontalFrameSize() -
+			lipgloss.Width(f.Title) - titleGap)
 	}
-	if !m.isOnboarding && !m.summaryMode {
-		rc.TitleInfo = m.modelTypeRadioView()
+	f.addInput()
+
+	msg := emptyNoMatches
+	if !m.list.HasModels() {
+		msg = "No models available."
 	}
-
-	if m.isOnboarding {
-		titleText := t.Dialog.PrimaryText.Render("To start, let's choose a provider and model.")
-		rc.AddPart(titleText)
-	}
-
-	inputView := t.Dialog.InputPrompt.Render(m.input.View())
-	rc.AddPart(inputView)
-
-	listView := t.Dialog.List.Height(m.list.Height()).Render(m.list.Render())
-	listView = joinScrollbar(t, listView, listHeight, listTotalHeight, listHeight, m.list.Offset())
-	rc.AddPart(listView)
-
-	rc.Help = renderDialogHelp(t, &m.help, m, innerWidth)
-	if m.isOnboarding {
-		rc.Title = ""
-		rc.TitleInfo = ""
-		rc.IsOnboarding = true
-	}
+	f.addList(m.list, m.list.VisibleCount() == 0, msg, nil)
 
 	cur := m.Cursor()
-	view := rc.Render()
-	m.updateListArea(area, view, listView, rc.Help, rc.ViewStyle, t.Dialog.List, innerWidth, listHeight)
+	view := f.Render()
+	m.listArea = f.listArea(area, view)
 
 	if m.isOnboarding {
 		cur = adjustOnboardingInputCursor(t, cur)
@@ -439,71 +442,16 @@ func (m *Models) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	return cur
 }
 
-func (m *Models) updateListArea(
-	area uv.Rectangle,
-	view string,
-	bodyView string,
-	helpView string,
-	viewStyle lipgloss.Style,
-	bodyStyle lipgloss.Style,
-	bodyWidth int,
-	bodyHeight int,
-) {
-	viewWidth, viewHeight := lipgloss.Size(view)
-	dialogArea := common.CenterRect(area, min(viewWidth, area.Dx()), min(viewHeight, area.Dy()))
-	if m.isOnboarding {
-		dialogArea = common.BottomLeftRect(area, min(viewWidth, area.Dx()), min(viewHeight, area.Dy()))
-		// IsOnboarding bypasses the view frame entirely; remove its
-		// border, padding, and margins from hit-testing.
-		viewStyle = lipgloss.NewStyle()
-	}
-	bodyViewTop := dialogArea.Max.Y -
-		viewStyle.GetMarginBottom() -
-		viewStyle.GetBorderBottomSize() -
-		viewStyle.GetPaddingBottom() -
-		lipgloss.Height(helpView) -
-		lipgloss.Height(bodyView)
-	bodyMin := image.Pt(
-		dialogArea.Min.X+
-			viewStyle.GetMarginLeft()+
-			viewStyle.GetBorderLeftSize()+
-			viewStyle.GetPaddingLeft()+
-			bodyStyle.GetMarginLeft()+
-			bodyStyle.GetBorderLeftSize()+
-			bodyStyle.GetPaddingLeft(),
-		bodyViewTop+
-			bodyStyle.GetMarginTop()+
-			bodyStyle.GetBorderTopSize()+
-			bodyStyle.GetPaddingTop(),
-	)
-	m.listArea = image.Rect(
-		bodyMin.X,
-		bodyMin.Y,
-		bodyMin.X+bodyWidth,
-		bodyMin.Y+bodyHeight,
-	).Intersect(dialogArea).Intersect(area)
-}
-
 // ShortHelp returns the short help view.
 func (m *Models) ShortHelp() []key.Binding {
 	if m.isOnboarding {
-		return []key.Binding{
-			m.keyMap.UpDown,
-			m.keyMap.Select,
-		}
+		return dialogHelp(m.keyMap.Select, m.keyMap.Close, m.keyMap.UpDown)
 	}
-	h := []key.Binding{
-		m.keyMap.UpDown,
-	}
-	if !m.summaryMode {
-		h = append(h, m.keyMap.Tab)
-	}
-	h = append(h, m.keyMap.Select)
-	if m.isSelectedConfigured() {
-		h = append(h, m.keyMap.Edit)
-	}
-	h = append(h, m.keyMap.Close)
-	return h
+	edit := m.keyMap.Edit
+	edit.SetEnabled(m.isSelectedConfigured())
+	tab := m.keyMap.Tab
+	tab.SetEnabled(!m.summaryMode)
+	return dialogHelp(m.keyMap.Select, m.keyMap.Close, m.keyMap.UpDown, tab, edit)
 }
 
 // FullHelp returns the full help view.
