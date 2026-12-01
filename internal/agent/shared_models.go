@@ -215,15 +215,32 @@ func (c *coordinator) sessionSelection(ctx context.Context, sessionID string) (s
 	if err != nil {
 		return config.SelectedModel{}, laneDefault, err
 	}
-	switch {
-	case last.Model == "":
-		// No transcript yet — the implicit pin is the only record.
-	case last.Provider == def.Provider && last.Model == def.Model:
-		return def, laneLastReply, nil
-	case !cfg.IsModelAvailable(last.Provider, last.Model):
-		slog.Debug("Not resuming a session on a model no longer offered", "provider", last.Provider, "model", last.Model)
-	default:
-		return last, laneLastReply, nil
+	if last.Model != "" {
+		switch {
+		case implicitPinned && implicit.Provider == last.Provider && implicit.Model == last.Model:
+			// Pin and transcript agree on identity: the pin wins
+			// because it carries the session's frozen settings —
+			// effort, think, tuning — while the transcript records
+			// only provider/model. Returning the bare reply (or
+			// worse, the evolved default) would silently move a
+			// session pinned to effort=low onto the default's
+			// effort=high.
+			return implicit, laneImplicit, nil
+		case !cfg.IsModelAvailable(last.Provider, last.Model):
+			if implicitPinned {
+				// The pin is stale — the session genuinely replied
+				// on a different model — so it must not be
+				// resurrected. Resolve the unavailable reply and
+				// let the build error surface instead.
+				slog.Debug("Not resuming a session on a model no longer offered", "provider", last.Provider, "model", last.Model)
+				return last, laneLastReply, nil
+			}
+			slog.Debug("Not resuming a session on a model no longer offered", "provider", last.Provider, "model", last.Model)
+		case last.Provider == def.Provider && last.Model == def.Model:
+			return def, laneLastReply, nil
+		default:
+			return last, laneLastReply, nil
+		}
 	}
 
 	if implicitPinned {

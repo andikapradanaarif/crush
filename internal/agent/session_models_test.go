@@ -306,3 +306,93 @@ func TestSessionModels_TranscriptOutranksImplicitPin(t *testing.T) {
 	require.Equal(t, "override-model", sel.Model,
 		"the transcript is newer truth than the stale materialization")
 }
+
+// TestSessionModels_PinSettingsSurviveDefaultEvolution pins the
+// settings-isolation invariant: when pin and transcript agree on
+// provider/model, the pin's frozen settings win — the session must not
+// silently adopt the evolved default's effort.
+func TestSessionModels_PinSettingsSurviveDefaultEvolution(t *testing.T) {
+	t.Parallel()
+	env := newSessionModelTestEnv(t)
+	ctx := t.Context()
+
+	env.coord.cfg.Config().Providers.Set("test-openai-compat", config.ProviderConfig{
+		ID:      "test-openai-compat",
+		Name:    "Test",
+		Type:    openaicompat.Name,
+		BaseURL: "http://127.0.0.1:0/v1",
+		APIKey:  "test",
+		Models:  []catwalk.Model{{ID: "override-model"}, {ID: "pin-model"}},
+	})
+	env.coord.cfg.Config().Models[config.SelectedModelTypeLarge] = config.SelectedModel{
+		Provider: "test-openai-compat", Model: "pin-model", ReasoningEffort: "high",
+	}
+
+	sess, err := env.sessions.Create(ctx, "settings isolation")
+	require.NoError(t, err)
+
+	// The session's pin froze effort=low; the transcript agrees on
+	// identity but records no settings.
+	env.coord.sessionModelsMu.Lock()
+	env.coord.setSessionImplicitPinLocked(sess.ID, config.SelectedModel{
+		Provider: "test-openai-compat", Model: "pin-model", ReasoningEffort: "low",
+	})
+	env.coord.sessionModelsMu.Unlock()
+	_, err = env.coord.messages.Create(ctx, sess.ID, message.CreateMessageParams{
+		Role:     message.Assistant,
+		Parts:    []message.ContentPart{message.TextContent{Text: "reply"}},
+		Provider: "test-openai-compat",
+		Model:    "pin-model",
+	})
+	require.NoError(t, err)
+
+	sel, _, err := env.coord.sessionSelection(ctx, sess.ID)
+	require.NoError(t, err)
+	require.Equal(t, "low", sel.ReasoningEffort,
+		"the pin's frozen settings win over the evolved default")
+}
+
+// TestSessionModels_UnavailableTranscriptBeatsStalePin pins the
+// catalog-removal edge: a session that replied on a since-removed model
+// must resolve that model — surfacing the build error — rather than
+// fall back to a divergent stale pin.
+func TestSessionModels_UnavailableTranscriptBeatsStalePin(t *testing.T) {
+	t.Parallel()
+	env := newSessionModelTestEnv(t)
+	ctx := t.Context()
+
+	env.coord.cfg.Config().Providers.Set("test-openai-compat", config.ProviderConfig{
+		ID:      "test-openai-compat",
+		Name:    "Test",
+		Type:    openaicompat.Name,
+		BaseURL: "http://127.0.0.1:0/v1",
+		APIKey:  "test",
+		Models:  []catwalk.Model{{ID: "pin-model"}},
+	})
+	env.coord.cfg.Config().Models[config.SelectedModelTypeLarge] = config.SelectedModel{
+		Provider: "test-openai-compat", Model: "pin-model",
+	}
+
+	sess, err := env.sessions.Create(ctx, "catalog removal")
+	require.NoError(t, err)
+
+	// Divergent stale pin (available) vs. transcript reply on a model
+	// that has left the catalog.
+	env.coord.sessionModelsMu.Lock()
+	env.coord.setSessionImplicitPinLocked(sess.ID, config.SelectedModel{
+		Provider: "test-openai-compat", Model: "pin-model",
+	})
+	env.coord.sessionModelsMu.Unlock()
+	_, err = env.coord.messages.Create(ctx, sess.ID, message.CreateMessageParams{
+		Role:     message.Assistant,
+		Parts:    []message.ContentPart{message.TextContent{Text: "reply"}},
+		Provider: "test-openai-compat",
+		Model:    "gone-model",
+	})
+	require.NoError(t, err)
+
+	sel, _, err := env.coord.sessionSelection(ctx, sess.ID)
+	require.NoError(t, err)
+	require.Equal(t, "gone-model", sel.Model,
+		"the unavailable latest reply must surface, not the stale pin")
+}
