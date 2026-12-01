@@ -133,7 +133,7 @@ func GetBackgroundShellManager() *BackgroundShellManager {
 // can stop it with its owner's other shells. headBefore carries the
 // caller's pre-exec HEAD stamp through to whoever records the run —
 // opaque to the shell.
-func (m *BackgroundShellManager) Start(ctx context.Context, scope JobScope, workingDir string, blockFuncs []BlockFunc, coreutils CoreutilsMode, command, description string, maxJobs int, headBefore string) (*BackgroundShell, error) {
+func (m *BackgroundShellManager) Start(ctx context.Context, scope JobScope, opts *Options, command, description string, maxJobs int, headBefore string) (*BackgroundShell, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -148,11 +148,7 @@ func (m *BackgroundShellManager) Start(ctx context.Context, scope JobScope, work
 	seq := idCounter.Add(1)
 	id := fmt.Sprintf("%03X", seq)
 
-	shell := NewShell(&Options{
-		WorkingDir: workingDir,
-		BlockFuncs: blockFuncs,
-		Coreutils:  coreutils,
-	})
+	shell := NewShell(opts)
 
 	shellCtx, cancel := context.WithCancel(ctx)
 
@@ -161,7 +157,7 @@ func (m *BackgroundShellManager) Start(ctx context.Context, scope JobScope, work
 		seq:         seq,
 		Command:     command,
 		Description: description,
-		WorkingDir:  workingDir,
+		WorkingDir:  shell.cwd,
 		HeadBefore:  headBefore,
 		Shell:       shell,
 		StartedAt:   time.Now(),
