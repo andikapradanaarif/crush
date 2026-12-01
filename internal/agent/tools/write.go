@@ -99,7 +99,7 @@ func NewWriteTool(
 				strings.TrimPrefix(filePath, workingDir),
 			)
 
-			shown, scope, _ := root.Scope(filePath)
+			realPath, shown, scope := resolveForPermission(root, filePath)
 			p, err := permissions.Request(
 				ctx,
 				permission.CreatePermissionRequest{
@@ -129,7 +129,7 @@ func NewWriteTool(
 				return resp, nil
 			}
 
-			if err = writeFileWithParents(root, filePath, []byte(params.Content)); err != nil {
+			if err = writeFilePinned(realPath, []byte(params.Content)); err != nil {
 				return fantasy.NewTextErrorResponse(fmt.Sprintf("Failed to write file: %s", err)), nil
 			}
 
@@ -173,13 +173,26 @@ func NewWriteTool(
 
 // writeFileWithParents writes data to path, creating any missing parent
 // directories. Call it only after write permission has been granted.
-// writeFileWithParents writes data to the resolved physical form of
-// path — the path the permission scope was computed from — refusing a
-// symlink swapped in while the prompt was open: approving target A must
-// never write target B. CreateNoFollow creates missing parents.
-func writeFileWithParents(root fsext.Root, path string, data []byte) error {
-	realPath, _ := root.Resolve(path)
-	outFile, err := fsext.CreateNoFollow(realPath, 0o644)
+// resolveForPermission resolves path once, before the permission prompt,
+// returning the pinned physical write target alongside the display path
+// and permission scope. The pinned path must be what the write uses:
+// resolving again after approval would follow a symlink retargeted while
+// the prompt was open, writing a target the user never approved.
+func resolveForPermission(root fsext.Root, path string) (realPath, shown, scope string) {
+	realPath, inside := root.Resolve(path)
+	if inside {
+		return realPath, path, root.Lexical
+	}
+	return realPath, realPath, realPath
+}
+
+// writeFilePinned writes data to physical — the exact path resolved
+// before the permission prompt — refusing a symlink swapped in below it
+// since. The path must NOT be re-resolved here: a link retargeted while
+// the prompt was open would otherwise redirect the write away from the
+// approved target. CreateNoFollow creates missing parents.
+func writeFilePinned(physical string, data []byte) error {
+	outFile, err := fsext.CreateNoFollow(physical, 0o644)
 	if err != nil {
 		return fmt.Errorf("failed to write file: %w", err)
 	}

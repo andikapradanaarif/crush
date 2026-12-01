@@ -10,6 +10,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/charmbracelet/crush/internal/filetracker"
+	"github.com/charmbracelet/crush/internal/fsext"
 	"github.com/charmbracelet/crush/internal/permission/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -85,4 +86,32 @@ func TestWriteToolWritesThroughSymlinkedParent(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join(real, "out.txt"))
 	require.NoError(t, err)
 	require.Equal(t, "pinned", string(b))
+}
+
+func TestWritePinnedFollowsApprovedTarget(t *testing.T) {
+	t.Parallel()
+
+	// The approved target is pinned at resolution time: retargeting the
+	// symlink after the permission scope was computed must not redirect
+	// the write — target A approved, target A written.
+	workingDir := t.TempDir()
+	targetA := t.TempDir()
+	targetB := t.TempDir()
+	link := filepath.Join(workingDir, "link")
+	require.NoError(t, os.Symlink(targetA, link))
+
+	root := fsext.NewRoot(workingDir)
+	realPath, _, _ := resolveForPermission(root, filepath.Join(workingDir, "link", "out.txt"))
+
+	// The prompt is open; the symlink is retargeted meanwhile.
+	require.NoError(t, os.Remove(link))
+	require.NoError(t, os.Symlink(targetB, link))
+
+	require.NoError(t, writeFilePinned(realPath, []byte("pinned")))
+
+	b, err := os.ReadFile(filepath.Join(targetA, "out.txt"))
+	require.NoError(t, err, "the approved target must receive the write")
+	require.Equal(t, "pinned", string(b))
+	_, err = os.Stat(filepath.Join(targetB, "out.txt"))
+	require.True(t, os.IsNotExist(err), "the retargeted destination must not receive the write")
 }

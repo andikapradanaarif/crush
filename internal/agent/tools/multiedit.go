@@ -163,7 +163,7 @@ func processMultiEditWithCreation(edit editContext, params MultiEditParams, call
 	// Check permissions
 	_, additions, removals := diff.GenerateDiff("", currentContent, strings.TrimPrefix(params.FilePath, edit.workingDir))
 
-	shown, scope, _ := edit.root.Scope(params.FilePath)
+	realPath, shown, scope := resolveForPermission(edit.root, params.FilePath)
 	editsApplied := len(params.Edits) - len(failedEdits)
 	var description string
 	if len(failedEdits) > 0 {
@@ -200,7 +200,7 @@ func processMultiEditWithCreation(edit editContext, params MultiEditParams, call
 		return resp, nil
 	}
 
-	if err = writeFileWithParents(edit.root, params.FilePath, []byte(currentContent)); err != nil {
+	if err = writeFilePinned(realPath, []byte(currentContent)); err != nil {
 		return fantasy.NewTextErrorResponse(fmt.Sprintf("Failed to write file: %s", err)), nil
 	}
 
@@ -268,7 +268,7 @@ func processMultiEditExistingFile(edit editContext, params MultiEditParams, call
 	// Generate diff and check permissions
 	_, additions, removals := diff.GenerateDiff(oldContent, currentContent, strings.TrimPrefix(params.FilePath, edit.workingDir))
 
-	shown, scope, _ := edit.root.Scope(params.FilePath)
+	realPath, shown, scope := resolveForPermission(edit.root, params.FilePath)
 	editsApplied := len(params.Edits) - len(failedEdits)
 	var description string
 	if len(failedEdits) > 0 {
@@ -310,7 +310,7 @@ func processMultiEditExistingFile(edit editContext, params MultiEditParams, call
 		writeContent, _ = fsext.ToWindowsLineEndings(writeContent)
 	}
 
-	if err := commitFileChange(edit, sessionID, params.FilePath, oldContent, writeContent); err != nil {
+	if err := commitFileChange(edit, sessionID, params.FilePath, realPath, oldContent, writeContent); err != nil {
 		return fantasy.NewTextErrorResponse(fmt.Sprintf("Failed to write file: %s", err)), nil
 	}
 

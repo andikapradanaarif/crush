@@ -121,7 +121,7 @@ func createNewFile(edit editContext, filePath, content string, call fantasy.Tool
 		content,
 		strings.TrimPrefix(filePath, edit.workingDir),
 	)
-	shown, scope, _ := edit.root.Scope(filePath)
+	realPath, shown, scope := resolveForPermission(edit.root, filePath)
 	p, err := edit.permissions.Request(
 		edit.ctx,
 		permission.CreatePermissionRequest{
@@ -152,7 +152,7 @@ func createNewFile(edit editContext, filePath, content string, call fantasy.Tool
 		return resp, nil
 	}
 
-	if err = writeFileWithParents(edit.root, filePath, []byte(content)); err != nil {
+	if err = writeFilePinned(realPath, []byte(content)); err != nil {
 		return fantasy.NewTextErrorResponse(fmt.Sprintf("Failed to write file: %s", err)), nil
 	}
 
@@ -236,11 +236,12 @@ func notFoundError(content, old string) error {
 	return errors.New(msg)
 }
 
-// commitFileChange writes newContent to filePath, updates the file history,
-// and records the read in the file tracker. Callers must convert line endings
-// before calling this function.
-func commitFileChange(edit editContext, sessionID, filePath, oldContent, newContent string) error {
-	if err := writeFileWithParents(edit.root, filePath, []byte(newContent)); err != nil {
+// commitFileChange writes newContent to writePath — the physical path
+// pinned before the permission prompt — updates the file history keyed
+// by filePath, and records the read in the file tracker. Callers must
+// convert line endings before calling this function.
+func commitFileChange(edit editContext, sessionID, filePath, writePath, oldContent, newContent string) error {
+	if err := writeFilePinned(writePath, []byte(newContent)); err != nil {
 		return err
 	}
 
@@ -328,7 +329,7 @@ func deleteContent(edit editContext, filePath, oldString string, replaceAll bool
 		strings.TrimPrefix(filePath, edit.workingDir),
 	)
 
-	shown, scope, _ := edit.root.Scope(filePath)
+	realPath, shown, scope := resolveForPermission(edit.root, filePath)
 	p, err := edit.permissions.Request(
 		edit.ctx,
 		permission.CreatePermissionRequest{
@@ -364,7 +365,7 @@ func deleteContent(edit editContext, filePath, oldString string, replaceAll bool
 		writeContent, _ = fsext.ToWindowsLineEndings(writeContent)
 	}
 
-	if err := commitFileChange(edit, sessionID, filePath, oldContent, writeContent); err != nil {
+	if err := commitFileChange(edit, sessionID, filePath, realPath, oldContent, writeContent); err != nil {
 		return fantasy.NewTextErrorResponse(fmt.Sprintf("Failed to write file: %s", err)), nil
 	}
 
@@ -402,7 +403,7 @@ func replaceContent(edit editContext, filePath, oldString, newString string, rep
 		strings.TrimPrefix(filePath, edit.workingDir),
 	)
 
-	shown, scope, _ := edit.root.Scope(filePath)
+	realPath, shown, scope := resolveForPermission(edit.root, filePath)
 	p, err := edit.permissions.Request(
 		edit.ctx,
 		permission.CreatePermissionRequest{
@@ -438,7 +439,7 @@ func replaceContent(edit editContext, filePath, oldString, newString string, rep
 		writeContent, _ = fsext.ToWindowsLineEndings(writeContent)
 	}
 
-	if err := commitFileChange(edit, sessionID, filePath, oldContent, writeContent); err != nil {
+	if err := commitFileChange(edit, sessionID, filePath, realPath, oldContent, writeContent); err != nil {
 		return fantasy.NewTextErrorResponse(fmt.Sprintf("Failed to write file: %s", err)), nil
 	}
 
