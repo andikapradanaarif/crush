@@ -2922,14 +2922,28 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 						return util.ReportError(errors.New("could not resolve the session's model; try again"))()
 					}
 				}
+				// The no-op check compares the request against the
+				// session's CURRENT effective effort — captured before
+				// the overwrite — not the configured slot's: a sticky
+				// pin carries only provider/model, so its empty effort
+				// means model-default even when the configured slot
+				// names the same model with an effort. Skipping there
+				// would drop the user's explicit choice.
+				currentEffort := sel.ReasoningEffort
 				sel.ReasoningEffort = effort
 				sameAsConfigured := sel.Provider == configured.Provider && sel.Model == configured.Model
-				if !hadOverride && sameAsConfigured && sel.ReasoningEffort == configured.ReasoningEffort {
+				if !hadOverride && sameAsConfigured && effort == currentEffort {
 					// Already resolves to this effort — persisting
 					// would only pin the configured model for no
 					// effect.
 					return util.NewInfoMsg("Reasoning effort is already " + common.FormatReasoningEffort(effort))
 				}
+				// Note the pin written for a sticky session is bare:
+				// sticky resolution drops every tuning field (think,
+				// max_tokens, sampling, provider options), so this
+				// override discards customizations the configured slot
+				// may carry. Inherent to upstream's sticky design, not
+				// this write — but visible here.
 				if err := ws.SetSessionModel(context.TODO(), sessionID, &sel); err != nil {
 					return util.ReportError(err)()
 				}

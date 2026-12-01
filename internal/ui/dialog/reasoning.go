@@ -64,8 +64,8 @@ var (
 // NewReasoning creates a new reasoning effort dialog. A non-empty
 // sessionID scopes the selection to that session's model override.
 // effectiveModel is the session's resolved effective selection — the
-// caller reads it from the memoized workspace probe, since probing
-// here would block the UI goroutine; the zero selection falls back
+// caller probes it off the Update goroutine before opening, since
+// probing here would block the UI; the zero selection falls back
 // to the persisted override or configured slot.
 func NewReasoning(com *common.Common, sessionID string, sessionModel *config.SelectedModel, effectiveModel config.SelectedModel) (*Reasoning, error) {
 	r := &Reasoning{com: com, sessionID: sessionID, sessionModel: sessionModel, effectiveModel: effectiveModel}
