@@ -1757,10 +1757,16 @@ func isInsideWorktree(dir string) bool {
 // repositories, missing git binary, plain directories, or any other
 // failure mode). Linked worktrees and submodules each report their own
 // top-level, which is what callers want when bounding lookups.
-// worktreeRootCache memoizes the git worktree root per directory. The root
-// is stable for the life of the process, so we avoid re-shelling out to
-// "git rev-parse" on every config reload. Keyed by the requested dir; the
-// value is the resolved root ("" when dir is not in a git worktree).
+// worktreeRootCache memoizes the git worktree root per directory, but only
+// positive verdicts. A found root is stable for the life of the process —
+// a worktree is practically never un-created, and a stale positive errs
+// benignly (the boundary stays at a root that still exists) — so positive
+// memoization avoids re-shelling out to "git rev-parse" on every config
+// reload. A negative verdict is not stable: git init or a clone can make
+// dir a worktree at any time, and caching it would hide the repository for
+// the rest of the process — the restrictive no-repo ls limits would stay
+// clamped and the root's skills undiscovered. Negative probes fail fast,
+// so they are re-run rather than remembered. Keyed by the requested dir.
 var worktreeRootCache sync.Map // map[string]string
 
 func worktreeRoot(dir string) string {
@@ -1768,7 +1774,9 @@ func worktreeRoot(dir string) string {
 		return cached.(string)
 	}
 	root := computeWorktreeRoot(dir)
-	worktreeRootCache.Store(dir, root)
+	if root != "" {
+		worktreeRootCache.Store(dir, root)
+	}
 	return root
 }
 
