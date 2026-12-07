@@ -212,6 +212,28 @@ func refreshProviders(ctx context.Context) (catwalkChanged, hyperChanged bool, e
 	return catwalkChanged, hyperChanged, errors.Join(catwalkErr, hyperErr)
 }
 
+// RefetchProviderCatalogs refreshes the process-global Catwalk and Hyper
+// catalog copies, so Providers serves fresh data afterward. It answers an
+// external "the catalogs changed" signal — a client/server mode TUI hears
+// it from its server, whose syncers are independent of this process's.
+// Revalidate would not do here: it fetches only while the copy is stale
+// from startup, but the signal arrives long after the first load, when a
+// cold-fetched copy is stale in practice yet flagged fresh. Refetch is
+// still cheap when nothing changed: the fetch is etag-conditional. Syncers
+// nobody has initialized are left alone — their first Get fetches anyway.
+func RefetchProviderCatalogs(ctx context.Context) error {
+	var catwalkErr, hyperErr error
+	var wg sync.WaitGroup
+	if catwalkSyncer.Initialized() {
+		wg.Go(func() { _, catwalkErr = catwalkSyncer.Refetch(ctx) })
+	}
+	if hyperSyncer.Initialized() {
+		wg.Go(func() { _, hyperErr = hyperSyncer.Refetch(ctx) })
+	}
+	wg.Wait()
+	return errors.Join(catwalkErr, hyperErr)
+}
+
 type cache[T any] struct {
 	path string
 }

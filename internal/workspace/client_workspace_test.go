@@ -426,22 +426,67 @@ func TestTranslateEvent_UpdateAvailable(t *testing.T) {
 	require.True(t, got.IsDevelopment)
 }
 
-// TestTranslateEvent_CatalogsRefreshed verifies that an incoming
-// proto.CatalogsRefreshed event is converted back into the
-// app.CatalogsRefreshedMsg that the TUI expects, so client/server mode
-// reloads an open models dialog like local mode does.
-func TestTranslateEvent_CatalogsRefreshed(t *testing.T) {
+// TestConsumeEvents_CatalogsRefreshedRefreshesFirst covers the regression
+// where the refresh signal reached the UI before the client process's own
+// catalogs were revalidated: an open model picker rebuilt from the same
+// stale in-memory catalog it already showed. The event must not be
+// forwarded before the refresh completes, and must be forwarded after.
+func TestConsumeEvents_CatalogsRefreshedRefreshesFirst(t *testing.T) {
 	t.Parallel()
 
-	w := NewClientWorkspace(nil, proto.Workspace{})
-	ev := pubsub.Event[proto.CatalogsRefreshed]{
+	refreshStarted := make(chan struct{})
+	finishRefresh := make(chan struct{})
+	refreshDone := false
+	var mu sync.Mutex
+	w := NewClientWorkspace(nil, proto.Workspace{}, WithCatalogRefresher(
+		func(context.Context) error {
+			close(refreshStarted)
+			<-finishRefresh
+			mu.Lock()
+			refreshDone = true
+			mu.Unlock()
+			return nil
+		},
+	))
+
+	evc := make(chan any, 1)
+	sent := make(chan tea.Msg, 1)
+	done := make(chan struct{})
+	go func() {
+		w.consumeEvents(evc, func(msg tea.Msg) { sent <- msg })
+		close(done)
+	}()
+
+	evc <- pubsub.Event[proto.CatalogsRefreshed]{
 		Type:    pubsub.UpdatedEvent,
 		Payload: proto.CatalogsRefreshed{},
 	}
 
-	out := w.translateEvent(ev)
-	_, ok := out.(app.CatalogsRefreshedMsg)
-	require.True(t, ok, "expected app.CatalogsRefreshedMsg, got %T", out)
+	select {
+	case <-refreshStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the catalog refresh never started")
+	}
+	select {
+	case msg := <-sent:
+		t.Fatalf("the refresh signal was forwarded before the refresh completed: %T", msg)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(finishRefresh)
+	select {
+	case msg := <-sent:
+		_, ok := msg.(app.CatalogsRefreshedMsg)
+		require.True(t, ok, "expected app.CatalogsRefreshedMsg, got %T", msg)
+	case <-time.After(2 * time.Second):
+		t.Fatal("the refresh signal was never forwarded")
+	}
+	mu.Lock()
+	require.True(t, refreshDone, "the signal was forwarded before the refresh completed")
+	mu.Unlock()
+
+	close(evc)
+	<-done
 }
 
 func TestClientWorkspaceListMCPPrompts(t *testing.T) {

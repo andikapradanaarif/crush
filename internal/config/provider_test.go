@@ -516,3 +516,71 @@ func TestCacheStore_ReplacesFileInsteadOfRewritingIt(t *testing.T) {
 	require.Len(t, entries, 1, "only the cache file should remain")
 	require.Equal(t, "providers.json", entries[0].Name())
 }
+
+// TestRefetchProviderCatalogs_ReloadsLoadedSyncer covers the client/server
+// catalog-refresh regression: once a syncer has loaded, Get serves memory,
+// so a client that merely forwarded the server's refresh signal rebuilt
+// its model picker from the same stale catalog. RefetchProviderCatalogs
+// must replace the in-memory copy even when the cold start fetched fresh
+// (stale == false), the state Revalidate does not re-fetch.
+func TestRefetchProviderCatalogs_ReloadsLoadedSyncer(t *testing.T) {
+	// No t.Parallel: swaps the process-global syncers.
+	tmpDir := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", tmpDir)
+
+	testCatwalkSyncer := newCatwalkSync()
+	testHyperSyncer := newHyperSync()
+	originalCatwalkSyncer := catwalkSyncer
+	originalHyperSyncer := hyperSyncer
+	defer func() {
+		catwalkSyncer = originalCatwalkSyncer
+		hyperSyncer = originalHyperSyncer
+	}()
+	catwalkSyncer = testCatwalkSyncer
+	hyperSyncer = testHyperSyncer
+
+	mockCatwalk := &mockCatwalkClient{
+		providers: []catwalk.Provider{{Name: "ProviderV1", ID: "p1"}},
+	}
+	mockHyper := &mockHyperClient{
+		provider: catwalk.Provider{
+			Name:   "Hyper",
+			ID:     "hyper",
+			Models: []catwalk.Model{{ID: "hyper-1"}},
+		},
+	}
+	testCatwalkSyncer.Init(mockCatwalk.GetProviders, tmpDir+"/providers.json", true)
+	testHyperSyncer.Init(mockHyper.Get, tmpDir+"/hyper.json", true)
+
+	// The picker's first open cold-loads both syncers, as loadProviders does.
+	got, err := testCatwalkSyncer.Get(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, "ProviderV1", got[0].Name)
+	_, err = testHyperSyncer.Get(t.Context())
+	require.NoError(t, err)
+
+	// The upstream catalog changes, as when a server revalidates later.
+	mockCatwalk.providers = []catwalk.Provider{{Name: "ProviderV2", ID: "p1"}}
+
+	// A loaded syncer serves memory: without a refresh, the picker rebuild
+	// would show the same stale rows it already shows.
+	got, err = testCatwalkSyncer.Get(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, "ProviderV1", got[0].Name)
+
+	// The startup revalidation does not help either: the cold start
+	// fetched fresh, so nothing is flagged stale and no fetch happens —
+	// the mock would answer v2 if one did.
+	_, err = testCatwalkSyncer.Revalidate(t.Context())
+	require.NoError(t, err)
+	got, err = testCatwalkSyncer.Get(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, "ProviderV1", got[0].Name, "Revalidate must not re-fetch a cold-fetched syncer")
+
+	require.NoError(t, RefetchProviderCatalogs(t.Context()))
+
+	got, err = testCatwalkSyncer.Get(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, "ProviderV2", got[0].Name)
+	require.Equal(t, 2, mockHyper.callCount, "the hyper syncer re-fetches too")
+}
