@@ -1419,12 +1419,16 @@ func (w *ClientWorkspace) consumeEvents(evc <-chan any, send func(tea.Msg)) {
 // server refreshed its own process-global syncers; the client's are
 // independent, and once loaded they serve memory — forwarding without the
 // refresh would rebuild an open model picker from the same stale catalog
-// it already shows.
+// it already shows. The workspace snapshot is refreshed too: the picker
+// also reads config-backed rows — ChatGPT/Grok subscription catalogs and
+// discovered custom-provider models — and the server's reload carries
+// those, while no ConfigChanged accompanies a catalog refresh.
 func (w *ClientWorkspace) refreshCatalogsThenForward(send func(tea.Msg)) {
 	go func() {
 		if err := w.catalogRefresher(w.subCtx); err != nil {
 			slog.Warn("Failed to refresh provider catalogs", "error", err)
 		}
+		w.refreshWorkspace()
 		if send != nil {
 			send(app.CatalogsRefreshedMsg{})
 		}
