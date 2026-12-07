@@ -226,8 +226,10 @@ func wrapEvent(ev any) *pubsub.Payload {
 			},
 		})
 	case app.CatalogsRefreshedMsg:
-		// TODO: remote clients keep their catalogs until the next config change.
-		return nil
+		return envelope(pubsub.PayloadTypeCatalogsRefreshed, pubsub.Event[proto.CatalogsRefreshed]{
+			Type:    pubsub.UpdatedEvent,
+			Payload: proto.CatalogsRefreshed{},
+		})
 	case pubsub.Event[skills.Event]:
 		return envelope(pubsub.PayloadTypeSkillsEvent, pubsub.Event[proto.SkillsEvent]{
 			Type:    e.Type,

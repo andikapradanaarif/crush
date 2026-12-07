@@ -1656,6 +1656,8 @@ func (w *ClientWorkspace) translateEvent(ev any) tea.Msg {
 			LatestVersion:  e.Payload.LatestVersion,
 			IsDevelopment:  e.Payload.IsDevelopment,
 		}
+	case pubsub.Event[proto.CatalogsRefreshed]:
+		return app.CatalogsRefreshedMsg{}
 	case pubsub.Event[proto.HostThemeState]:
 		theme := e.Payload.Theme
 		if e.Type == pubsub.DeletedEvent {

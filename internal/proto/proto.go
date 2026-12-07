@@ -77,6 +77,14 @@ type UpdateAvailable struct {
 	IsDevelopment  bool   `json:"is_development"`
 }
 
+// CatalogsRefreshed is published when provider catalogs fetched after
+// startup land on the server. It mirrors app.CatalogsRefreshedMsg across
+// the SSE boundary so an open models dialog in a client/server mode TUI
+// reloads its provider rows like a local-mode client does. The signal
+// carries no data: clients re-fetch through the same catalog path either
+// way.
+type CatalogsRefreshed struct{}
+
 // ClientSession is the payload of a client_session event: the session a
 // client of a workspace is viewing has changed. An empty SessionID means
 // the client no longer views one, such as the landing screen or after it

@@ -224,6 +224,7 @@ returns. A `session` event, for example, carries the same object as
 | `client_session`               | A client switched to another session.                                                                    |
 | `host_theme`                   | A host application set or cleared the theme. See [Theme](#theme).                                        |
 | `update_available`             | A newer version of Crush is out.                                                                         |
+| `catalogs_refreshed`           | Provider catalogs fetched after startup landed. An open model picker should reload its rows.             |
 
 A `message` event always carries the whole message, not just what changed. While
 the agent is writing, you'll get one `created` event and then a stream of

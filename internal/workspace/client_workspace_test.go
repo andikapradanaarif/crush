@@ -426,6 +426,24 @@ func TestTranslateEvent_UpdateAvailable(t *testing.T) {
 	require.True(t, got.IsDevelopment)
 }
 
+// TestTranslateEvent_CatalogsRefreshed verifies that an incoming
+// proto.CatalogsRefreshed event is converted back into the
+// app.CatalogsRefreshedMsg that the TUI expects, so client/server mode
+// reloads an open models dialog like local mode does.
+func TestTranslateEvent_CatalogsRefreshed(t *testing.T) {
+	t.Parallel()
+
+	w := NewClientWorkspace(nil, proto.Workspace{})
+	ev := pubsub.Event[proto.CatalogsRefreshed]{
+		Type:    pubsub.UpdatedEvent,
+		Payload: proto.CatalogsRefreshed{},
+	}
+
+	out := w.translateEvent(ev)
+	_, ok := out.(app.CatalogsRefreshedMsg)
+	require.True(t, ok, "expected app.CatalogsRefreshedMsg, got %T", out)
+}
+
 func TestClientWorkspaceListMCPPrompts(t *testing.T) {
 	t.Parallel()
 

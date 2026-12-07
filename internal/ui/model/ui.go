@@ -1850,9 +1850,13 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			TTL:  10 * time.Second,
 		}))
 	case app.CatalogsRefreshedMsg:
-		if models, ok := m.dialog.Dialog(dialog.ModelsID).(*dialog.Models); ok {
-			if err := models.ReloadProviders(); err != nil {
-				slog.Warn("Failed to show the refreshed models", "error", err)
+		// The regular and the summary pickers are the same *dialog.Models
+		// implementation under different IDs; whichever is open reloads.
+		for _, id := range []string{dialog.ModelsID, dialog.SummaryModelsID} {
+			if models, ok := m.dialog.Dialog(id).(*dialog.Models); ok {
+				if err := models.ReloadProviders(); err != nil {
+					slog.Warn("Failed to show the refreshed models", "error", err)
+				}
 			}
 		}
 	case workspace.ConnectionEvent:
