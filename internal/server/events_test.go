@@ -445,3 +445,18 @@ func TestToolProgressToProto_RoundTrip(t *testing.T) {
 	require.Equal(t, pubsub.UpdatedEvent, decoded.Type)
 	require.Equal(t, proto.ToolProgress(src.Payload), decoded.Payload)
 }
+
+// TestCatalogsRefreshedToProto_RoundTrip verifies the catalog-refresh
+// signal is forwarded over SSE instead of dropped, so an open models
+// dialog in a client/server mode TUI reloads like a local-mode one.
+func TestCatalogsRefreshedToProto_RoundTrip(t *testing.T) {
+	t.Parallel()
+
+	env := wrapEvent(app.CatalogsRefreshedMsg{})
+	require.NotNil(t, env)
+	require.Equal(t, pubsub.PayloadTypeCatalogsRefreshed, env.Type)
+
+	var decoded pubsub.Event[proto.CatalogsRefreshed]
+	require.NoError(t, json.Unmarshal(env.Payload, &decoded))
+	require.Equal(t, pubsub.UpdatedEvent, decoded.Type)
+}

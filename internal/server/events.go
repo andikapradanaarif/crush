@@ -225,6 +225,11 @@ func wrapEvent(ev any) *pubsub.Payload {
 				IsDevelopment:  e.IsDevelopment,
 			},
 		})
+	case app.CatalogsRefreshedMsg:
+		return envelope(pubsub.PayloadTypeCatalogsRefreshed, pubsub.Event[proto.CatalogsRefreshed]{
+			Type:    pubsub.UpdatedEvent,
+			Payload: proto.CatalogsRefreshed{},
+		})
 	case pubsub.Event[skills.Event]:
 		return envelope(pubsub.PayloadTypeSkillsEvent, pubsub.Event[proto.SkillsEvent]{
 			Type:    e.Type,

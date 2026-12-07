@@ -426,6 +426,111 @@ func TestTranslateEvent_UpdateAvailable(t *testing.T) {
 	require.True(t, got.IsDevelopment)
 }
 
+// TestConsumeEvents_CatalogsRefreshedRefreshesFirst covers the regression
+// where the refresh signal reached the UI before the client process's own
+// catalogs were revalidated: an open model picker rebuilt from the same
+// stale in-memory catalog it already showed. The event must not be
+// forwarded before the refresh completes, and must be forwarded after.
+// The workspace snapshot must be re-fetched too, before the forward:
+// config-backed picker rows (subscription catalogs, discovered models)
+// come from the snapshot, and no ConfigChanged accompanies the refresh.
+func TestConsumeEvents_CatalogsRefreshedRefreshesFirst(t *testing.T) {
+	t.Parallel()
+
+	var workspaceFetches atomic.Int32
+	workspaceFetchStarted := make(chan struct{})
+	finishWorkspaceFetch := make(chan struct{})
+	var fetchOnce sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/v1/workspaces/ws-1", r.URL.Path)
+		workspaceFetches.Add(1)
+		fetchOnce.Do(func() { close(workspaceFetchStarted) })
+		<-finishWorkspaceFetch
+		require.NoError(t, json.NewEncoder(rw).Encode(proto.Workspace{ID: "ws-1"}))
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() {
+		// Unblock the handler when the test fails before releasing it.
+		select {
+		case <-finishWorkspaceFetch:
+		default:
+			close(finishWorkspaceFetch)
+		}
+	})
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	c, err := client.NewClient(t.TempDir(), "tcp", u.Host)
+	require.NoError(t, err)
+
+	refreshStarted := make(chan struct{})
+	finishRefresh := make(chan struct{})
+	refreshDone := false
+	var mu sync.Mutex
+	w := NewClientWorkspace(c, proto.Workspace{ID: "ws-1"}, WithCatalogRefresher(
+		func(context.Context) error {
+			close(refreshStarted)
+			<-finishRefresh
+			mu.Lock()
+			refreshDone = true
+			mu.Unlock()
+			return nil
+		},
+	))
+
+	evc := make(chan any, 1)
+	sent := make(chan tea.Msg, 1)
+	done := make(chan struct{})
+	go func() {
+		w.consumeEvents(evc, func(msg tea.Msg) { sent <- msg })
+		close(done)
+	}()
+
+	evc <- pubsub.Event[proto.CatalogsRefreshed]{
+		Type:    pubsub.UpdatedEvent,
+		Payload: proto.CatalogsRefreshed{},
+	}
+
+	select {
+	case <-refreshStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the catalog refresh never started")
+	}
+	select {
+	case msg := <-sent:
+		t.Fatalf("the refresh signal was forwarded before the refresh completed: %T", msg)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(finishRefresh)
+	select {
+	case <-workspaceFetchStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the workspace snapshot was never re-fetched")
+	}
+	select {
+	case msg := <-sent:
+		t.Fatalf("the refresh signal was forwarded before the workspace refresh completed: %T", msg)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(finishWorkspaceFetch)
+	select {
+	case msg := <-sent:
+		_, ok := msg.(app.CatalogsRefreshedMsg)
+		require.True(t, ok, "expected app.CatalogsRefreshedMsg, got %T", msg)
+	case <-time.After(2 * time.Second):
+		t.Fatal("the refresh signal was never forwarded")
+	}
+	mu.Lock()
+	require.True(t, refreshDone, "the signal was forwarded before the refresh completed")
+	mu.Unlock()
+	require.EqualValues(t, 1, workspaceFetches.Load(),
+		"the workspace snapshot must be re-fetched exactly once")
+
+	close(evc)
+	<-done
+}
+
 func TestClientWorkspaceListMCPPrompts(t *testing.T) {
 	t.Parallel()
 

@@ -86,6 +86,11 @@ type ClientWorkspace struct {
 	// respawnServer brings a server back on the client's address after the
 	// previous one died. Nil leaves the loop retrying the address.
 	respawnServer func(context.Context) error
+
+	// catalogRefresher revalidates this process's provider catalogs when
+	// the server reports its own changed. Defaults to
+	// config.RefetchProviderCatalogs, swappable in tests.
+	catalogRefresher func(context.Context) error
 }
 
 // ClientWorkspaceOption configures a ClientWorkspace at construction time.
@@ -101,6 +106,16 @@ type ClientWorkspaceOption func(*ClientWorkspace)
 func WithServerRespawn(respawn func(ctx context.Context) error) ClientWorkspaceOption {
 	return func(w *ClientWorkspace) {
 		w.respawnServer = respawn
+	}
+}
+
+// WithCatalogRefresher sets the hook consumeEvents calls when the server
+// reports refreshed provider catalogs, before the refresh is forwarded to
+// the UI. Tests use it to control the refresh's timing; production wiring
+// leaves the config.RefetchProviderCatalogs default.
+func WithCatalogRefresher(refresher func(ctx context.Context) error) ClientWorkspaceOption {
+	return func(w *ClientWorkspace) {
+		w.catalogRefresher = refresher
 	}
 }
 
@@ -128,13 +143,14 @@ func NewClientWorkspace(c *client.Client, ws proto.Workspace, opts ...ClientWork
 	mgr := skills.NewManager(nil, nil, states, skills.WithGlobalMirror())
 	subCtx, subCancel := context.WithCancel(context.Background())
 	w := &ClientWorkspace{
-		client:      c,
-		ws:          ws,
-		skills:      mgr,
-		subCtx:      subCtx,
-		subCancel:   subCancel,
-		subDone:     make(chan struct{}),
-		herdrClient: herdr.Init(),
+		client:           c,
+		ws:               ws,
+		skills:           mgr,
+		subCtx:           subCtx,
+		subCancel:        subCancel,
+		subDone:          make(chan struct{}),
+		herdrClient:      herdr.Init(),
+		catalogRefresher: config.RefetchProviderCatalogs,
 	}
 	for _, opt := range opts {
 		opt(w)
@@ -1387,11 +1403,36 @@ func (w *ClientWorkspace) consumeEvents(evc <-chan any, send func(tea.Msg)) {
 			w.refreshWorkspace()
 			continue
 		}
+		if _, ok := ev.(pubsub.Event[proto.CatalogsRefreshed]); ok {
+			w.refreshCatalogsThenForward(send)
+			continue
+		}
 		translated := w.translateEvent(ev)
 		if translated != nil && send != nil {
 			send(translated)
 		}
 	}
+}
+
+// refreshCatalogsThenForward revalidates this process's provider catalogs
+// before forwarding the server's refresh signal, off the event loop. The
+// server refreshed its own process-global syncers; the client's are
+// independent, and once loaded they serve memory — forwarding without the
+// refresh would rebuild an open model picker from the same stale catalog
+// it already shows. The workspace snapshot is refreshed too: the picker
+// also reads config-backed rows — ChatGPT/Grok subscription catalogs and
+// discovered custom-provider models — and the server's reload carries
+// those, while no ConfigChanged accompanies a catalog refresh.
+func (w *ClientWorkspace) refreshCatalogsThenForward(send func(tea.Msg)) {
+	go func() {
+		if err := w.catalogRefresher(w.subCtx); err != nil {
+			slog.Warn("Failed to refresh provider catalogs", "error", err)
+		}
+		w.refreshWorkspace()
+		if send != nil {
+			send(app.CatalogsRefreshedMsg{})
+		}
+	}()
 }
 
 // shutdownDrainTimeout bounds how long Shutdown waits for the subscription

@@ -142,9 +142,13 @@ type ProviderConfig struct {
 	// lenient nounset, $(echo), or literal "") is omitted from the
 	// outgoing request rather than sent as "Header:".
 	ExtraHeaders map[string]string `json:"extra_headers,omitempty" jsonschema:"description=Additional HTTP headers to send with requests"`
-	// SessionAffinityHeader is the provider-specific header that carries a
-	// stable per-conversation token for routing and prompt-cache affinity.
-	SessionAffinityHeader string `json:"session_affinity_header,omitempty" jsonschema:"description=Header used to carry a stable conversation affinity token"`
+	// SessionAffinityHeader names an extra header that carries the
+	// session hash on every LLM request, for gateways that pin a
+	// session to one backend by their own header (LiteLLM reads
+	// x-litellm-session-id, OpenCode x-opencode-session). It is sent in
+	// addition to x-session-id and x-session-affinity. Empty falls back
+	// to the catwalk provider's session_affinity_header.
+	SessionAffinityHeader string `json:"session_affinity_header,omitempty" jsonschema:"description=Extra header that carries the session hash for gateway session affinity,example=x-litellm-session-id"`
 	// ExtraBody is merged verbatim into OpenAI-compatible request
 	// bodies. String values are NOT shell-expanded: this is a plain
 	// JSON passthrough so that arbitrary provider-extension fields
@@ -506,6 +510,7 @@ type Options struct {
 	ContextPaths         []string    `json:"context_paths,omitempty" jsonschema:"description=Paths to files containing context information for the AI,example=.cursorrules,example=CRUSH.md"`
 	GlobalContextPaths   []string    `json:"global_context_paths,omitempty" jsonschema:"description=Paths to files containing global context information for the AI,default=~/.config/crush/CRUSH.md,default=~/.config/AGENTS.md"`
 	SkillsPaths          []string    `json:"skills_paths,omitempty" jsonschema:"description=Paths to directories containing Agent Skills (folders with SKILL.md files),example=~/.config/crush/skills,example=./skills"`
+	GlobalSkillsPaths    []string    `json:"global_skills_paths,omitempty" jsonschema:"description=Global Agent Skills directories. When set\\, these replace the default global directories (~/.config/crush/skills\\, ~/.config/agents/skills\\, ~/.agents/skills\\, ~/.claude/skills),example=~/.config/crush/skills"`
 	TUI                  *TUIOptions `json:"tui,omitempty" jsonschema:"description=Terminal user interface options"`
 	Debug                bool        `json:"debug,omitempty" jsonschema:"description=Enable debug logging,default=false"`
 	DebugLSP             bool        `json:"debug_lsp,omitempty" jsonschema:"description=Enable debug logging for LSP servers,default=false"`

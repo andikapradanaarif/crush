@@ -283,8 +283,8 @@ type Model struct {
 	ProviderName string
 	// SystemPromptPrefix is the provider's configured system prompt prefix.
 	SystemPromptPrefix string
-	// SessionAffinityHeader is the provider-specific header that should
-	// carry this session's stable cache-affinity token.
+	// SessionAffinityHeader is the provider's extra session header name,
+	// sent alongside the defaults; empty sends only the defaults.
 	SessionAffinityHeader string
 	// build is the shared build this model came from; nil for test doubles.
 	build *sharedBuild
@@ -2911,10 +2911,13 @@ func (t *cacheMarkedTool) SetProviderOptions(opts fantasy.ProviderOptions) {
 }
 
 // sessionHeaders returns the HTTP headers we use for cache affinity on
-// every LLM request for a given session.
+// every LLM request for a given session: x-session-id and
+// x-session-affinity always, plus the provider's session_affinity_header
+// when it names one, so a gateway that routes on its own header (LiteLLM,
+// OpenCode) pins the session too.
 //
-// We use the session hash is used instead of the raw UUID so the header
-// value is deterministic and opaque.
+// We use the session hash instead of the raw UUID so the header value is
+// deterministic and opaque. Every header carries the same hash.
 func sessionHeaders(sessionID string, affinityHeaders ...string) map[string]string {
 	hash := session.HashID(sessionID)
 	headers := map[string]string{
@@ -3952,6 +3955,9 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 		}
 		systemPromptPrefix = attempt.model.SystemPromptPrefix
 		agent := newAgent(attempt.model.Model, titlePrompt, tok)
+		// The small and large models may sit on different providers, so
+		// each attempt carries its own provider's session headers.
+		streamCall.Headers = sessionHeaders(sessionID, attempt.model.SessionAffinityHeader)
 		resp, err = agent.Stream(ctx, streamCall)
 		// Title generation is a real model call; count every
 		// attempt's usage — failed attempts burned tokens too.

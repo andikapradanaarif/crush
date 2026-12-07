@@ -104,6 +104,16 @@ jobs:
           path: |
             dist
 
+  # Rebuild crush.charm.land from the docs of this release.
+  docs:
+    needs: release
+    permissions: {}
+    uses: ./.github/workflows/docs.yml
+    with:
+      ref: ${{ github.ref_name }}
+    secrets:
+      PERSONAL_ACCESS_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+
   # Optional metadata for the archives GoReleaser has already published.
   # Keep signing away from release-write access and the publishing secrets.
   packslip:
@@ -127,7 +137,6 @@ jobs:
         continue-on-error: true
         uses: jdx/packslip@9d5b1c469ba90d26b6dbd0a0162e84a95da524d5 # v1.11.5
         with:
-          packslip-sha256: 82a1064adb98517bd2f1a88957b7ca9bcfe071b2725ccec725f2db47a98a24eb
           artifacts: dist/crush_*.tar.gz dist/crush_*.zip
           bin: crush
           resources: |
