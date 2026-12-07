@@ -78,7 +78,9 @@ type like `ollama`, `lmstudio`, `llamacpp`; legacy values `openai`, `openai-comp
 `--disable BOOL`, `--flat-rate BOOL`, `--discover-models BOOL`,
 `--system-prompt-prefix TEXT`, `--extra-header KEY VALUE` (repeatable),
 `--extra-body JSON`, `--provider-options JSON`, `--aws-auth-refresh CMD`
-(Bedrock only: command run when AWS credentials expire).
+(Bedrock only: command run when AWS credentials expire),
+`--session-affinity-header NAME` (one more header carrying the session hash,
+e.g. `x-litellm-session-id` for LiteLLM session affinity).
 
 OAuth sign-in flags — any of them marks the provider as one `crush login
 <id>` can authenticate. `--oauth-issuer` plus `--oauth-client-id` are enough
@@ -273,7 +275,9 @@ option reset <list-key>    # clear a list option back to empty
   `CRUSH_SERVER_READY_TIMEOUT`, `CRUSH_SERVER_IDLE_TIMEOUT`, and
   `CRUSH_SERVER_DETACH_GRACE` take priority when set.
 - **List keys** (singular, one value per call, repeatable): `context-path`,
-  `global-context-path`, `skill-path`, `disable-skill`. Use `option reset <key>`
+  `global-context-path`, `skill-path`, `global-skill-path`, `disable-skill`.
+  `global-skill-path` replaces the default global skill dirs (e.g. to skip
+  `~/.claude/skills`). Use `option reset <key>`
   to wipe inherited values (e.g. after `source`).
 
 ```bash

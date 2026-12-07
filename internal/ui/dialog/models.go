@@ -112,7 +112,6 @@ type Models struct {
 	isOnboarding bool
 
 	modelType   ModelType
-	providers   []catwalk.Provider
 	id          string // dialog ID, defaults to ModelsID
 	summaryMode bool   // when true, dialog selects summary model
 
@@ -198,19 +197,8 @@ func newModelsInternal(
 	// Onboarding cannot be left before a model is chosen.
 	m.keyMap.Close.SetEnabled(!isOnboarding)
 
-	// A stale catalog must not keep this dialog from opening: it is the
-	// only way for the user to choose a model.
-	var err error
-	m.providers, err = config.Providers(m.com.Config())
-	if err != nil {
-		if len(m.providers) == 0 {
-			return nil, fmt.Errorf("failed to get providers: %w", err)
-		}
-		slog.Warn("Listing the previously known providers", "error", err)
-	}
-
 	if err := m.setProviderItems(); err != nil {
-		return nil, fmt.Errorf("failed to set provider items: %w", err)
+		return nil, err
 	}
 
 	return m, nil
@@ -231,6 +219,22 @@ func NewSummaryModels(com *common.Common) (*Models, error) {
 // ID implements Dialog.
 func (m *Models) ID() string {
 	return m.id
+}
+
+// ReloadProviders rebuilds the list from catalogs refreshed while the
+// dialog was open, keeping the highlighted model.
+func (m *Models) ReloadProviders() error {
+	var selectedID string
+	if item, ok := m.list.SelectedItem().(*ModelItem); ok {
+		selectedID = item.ID()
+	}
+	if err := m.setProviderItems(); err != nil {
+		return err
+	}
+	if m.list.SetSelectedItem(selectedID) {
+		m.list.ScrollToSelected()
+	}
+	return nil
 }
 
 // HandleMsg implements Dialog.
@@ -486,10 +490,14 @@ func (m *Models) setProviderItems() error {
 	// Track providers already added to avoid duplicates
 	addedProviders := make(map[string]bool)
 
-	// Get a list of known providers to compare against
+	// A stale catalog must not keep this dialog from opening: it is the
+	// only way for the user to choose a model.
 	knownProviders, err := config.Providers(cfg)
-	if err != nil && len(knownProviders) == 0 {
-		return fmt.Errorf("failed to get providers: %w", err)
+	if err != nil {
+		if len(knownProviders) == 0 {
+			return fmt.Errorf("failed to get providers: %w", err)
+		}
+		slog.Warn("Listing the previously known providers", "error", err)
 	}
 
 	containsProviderFunc := func(id string) func(p catwalk.Provider) bool {
@@ -507,8 +515,7 @@ func (m *Models) setProviderItems() error {
 		}
 
 		// Check if this provider is not in the known providers list
-		if !slices.ContainsFunc(knownProviders, containsProviderFunc(id)) ||
-			!slices.ContainsFunc(m.providers, containsProviderFunc(id)) {
+		if !slices.ContainsFunc(knownProviders, containsProviderFunc(id)) {
 			provider := p.ToProvider()
 
 			// Add this unknown provider to the list. The badge means the
@@ -559,7 +566,7 @@ func (m *Models) setProviderItems() error {
 
 	// Now add known providers from the predefined list.
 	// Providers already has Hyper at the front of the list.
-	for _, provider := range m.providers {
+	for _, provider := range knownProviders {
 		providerID := string(provider.ID)
 		if addedProviders[providerID] {
 			continue
@@ -629,7 +636,8 @@ func (m *Models) setProviderItems() error {
 	if len(recentItems) > 0 {
 		recentGroup := NewModelGroup(t, "Recently used", false)
 
-		var validRecentItems []config.SelectedModel
+		// Unlisted models are skipped, not pruned, so one whose provider is
+		// only briefly missing returns with it.
 		for _, recent := range recentItems {
 			key := modelKey(recent.Provider, recent.Model)
 			item, ok := itemsMap[key]
@@ -641,17 +649,9 @@ func (m *Models) setProviderItems() error {
 			item = NewModelItem(t, item.prov, item.model, m.modelType, true)
 			item.showProvider = true
 
-			validRecentItems = append(validRecentItems, recent)
 			recentGroup.AppendItems(item)
 			if recent.Model == currentModel.Model && recent.Provider == currentModel.Provider {
 				selectedItemID = item.ID()
-			}
-		}
-
-		if len(validRecentItems) != len(recentItems) {
-			// FIXME: Does this need to be here? Is it mutating the config during a read?
-			if err := m.com.Workspace.SetConfigField(config.ScopeGlobal, fmt.Sprintf("recent_models.%s", selectedType), validRecentItems); err != nil {
-				return fmt.Errorf("failed to update recent models: %w", err)
 			}
 		}
 
@@ -681,12 +681,12 @@ func (m *Models) selectInitialModel(selectedItemID string) {
 		m.list.ScrollToTop()
 		return
 	}
-	m.list.SetSelectedItem(selectedItemID)
-	if selectedItemID != "" {
+	if m.list.SetSelectedItem(selectedItemID) {
 		m.list.ScrollToSelected()
-	} else {
-		m.list.ScrollToTop()
+		return
 	}
+	m.list.SelectFirst()
+	m.list.ScrollToTop()
 }
 
 func modelKey(providerID, modelID string) string {

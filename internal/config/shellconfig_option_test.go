@@ -152,6 +152,17 @@ option skill-path ./mine`)
 	require.NotContains(t, paths, "./inherited-b")
 }
 
+func TestShellConfigOptionGlobalSkillPathReplacesDefaults(t *testing.T) {
+	t.Setenv("CRUSH_SKILLS_DIR", "")
+	store := loadCrushSh(t, `option global-skill-path /only/mine`)
+
+	paths := store.Config().Options.SkillsPaths
+	require.Contains(t, paths, "/only/mine")
+	for _, dir := range config.GlobalSkillsDirs(nil) {
+		require.NotContains(t, paths, dir)
+	}
+}
+
 func TestShellConfigOptionUnknownKeyFails(t *testing.T) {
 	_, err := loadCrushShErr(t, `option bogus-key value`)
 	require.Error(t, err)

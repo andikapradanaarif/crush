@@ -325,9 +325,9 @@ func Load(ctx context.Context, workingDir, dataDir string, debug bool) (*ConfigS
 
 	// Only an empty list is fatal: stale providers beat none.
 	gens := currentProviderGens()
-	providers, err := LoadProviders(ctx, cfg, func(ctx context.Context) error {
-		return store.RefreshOAuthToken(ctx, ScopeGlobal, "hyper")
-	})
+	initSyncers(cfg)
+	hyperSyncer.SetFetch(store.hyperClient().Get)
+	providers, err := loadProviders(ctx, cfg)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}
@@ -540,7 +540,11 @@ func (c *Config) configureProviders(ctx context.Context, store *ConfigStore, env
 		prepared.Type = p.Type
 		prepared.Models = p.Models
 		prepared.ExtraHeaders = headers
-		prepared.SessionAffinityHeader = cmp.Or(config.SessionAffinityHeader, p.SessionAffinityHeader)
+		affinityHeader, err := resolveSessionAffinityHeader(string(p.ID), config.SessionAffinityHeader, p.SessionAffinityHeader)
+		if err != nil {
+			return err
+		}
+		prepared.SessionAffinityHeader = affinityHeader
 		if prepared.ExtraParams == nil {
 			prepared.ExtraParams = make(map[string]string)
 		}
@@ -780,6 +784,12 @@ func (c *Config) configureProviders(ctx context.Context, store *ConfigStore, env
 			providerConfig.ExtraHeaders[k] = resolved
 		}
 
+		affinityHeader, err := resolveSessionAffinityHeader(id, providerConfig.SessionAffinityHeader, "")
+		if err != nil {
+			return err
+		}
+		providerConfig.SessionAffinityHeader = affinityHeader
+
 		if err := prepareDeclaredSpecs(id, &providerConfig, resolver); err != nil {
 			return err
 		}
@@ -976,8 +986,11 @@ func (c *Config) NormalizeOptions() {
 	if c.Options.NotebookStubSuperseded == nil {
 		c.Options.NotebookStubSuperseded = ptr(false)
 	}
+	// Auto-LSP defaults on, except in a clean start, which reads none of
+	// the project's markers. The semantic default is materialized either
+	// way, so the clean-mode check in setDefaults never sees a nil.
 	if c.Options.AutoLSP == nil {
-		c.Options.AutoLSP = ptr(true)
+		c.Options.AutoLSP = ptr(!IsClean())
 	}
 	// Must equal notebook.DefaultRawTokenBudget — config cannot
 	// import notebook (it imports us).
@@ -1034,21 +1047,31 @@ func (c *Config) setDefaults(workingDir, dataDir string) {
 	// Apply defaults to LSP configurations
 	c.applyLSPDefaults()
 
+	// A clean start reads none of the project's files on its own.
+	clean := IsClean()
+	if clean && c.Options.AutoLSP == nil {
+		c.Options.AutoLSP = new(false)
+	}
+
 	// Add the default context paths if they are not already present
-	c.Options.ContextPaths = append(slices.Clone(defaultContextPaths), c.Options.ContextPaths...)
+	if !clean {
+		c.Options.ContextPaths = append(slices.Clone(defaultContextPaths), c.Options.ContextPaths...)
+	}
 
 	slices.Sort(c.Options.ContextPaths)
 	c.Options.ContextPaths = slices.Compact(c.Options.ContextPaths)
 
-	// Add the default skills directories if not already present.
-	for _, dir := range GlobalSkillsDirs() {
+	// Add the global skills directories if not already present.
+	for _, dir := range GlobalSkillsDirs(c.Options.GlobalSkillsPaths) {
 		if !slices.Contains(c.Options.SkillsPaths, dir) {
 			c.Options.SkillsPaths = append(c.Options.SkillsPaths, dir)
 		}
 	}
 
 	// Project specific skills dirs.
-	c.Options.SkillsPaths = append(c.Options.SkillsPaths, ProjectSkillsDir(workingDir)...)
+	if !clean {
+		c.Options.SkillsPaths = append(c.Options.SkillsPaths, ProjectSkillsDir(workingDir)...)
+	}
 
 	if str, ok := os.LookupEnv("CRUSH_DISABLE_PROVIDER_AUTO_UPDATE"); ok {
 		c.Options.DisableProviderAutoUpdate, _ = strconv.ParseBool(str)
@@ -1323,6 +1346,12 @@ func applySelection(cfg *Config, def, sel SelectedModel) (SelectedModel, bool) {
 // up. Global user-level config locations are always included
 // regardless of the boundary.
 func lookupConfigs(cwd string) []string {
+	// A clean start reads only the global configs, which live in its
+	// scratch directory: what onboarding writes there still applies.
+	if IsClean() {
+		return []string{GlobalConfig(), shellConfigSibling(GlobalConfig()), GlobalConfigData()}
+	}
+
 	// Prepend global user config and machine-owned data JSON. Only the user
 	// config directory contributes a crushrc; the data directory is writable
 	// machine state and must never be executed as Bash. Missing files are
@@ -1666,6 +1695,14 @@ func migrateDisableNotifications() {
 	}
 }
 
+// IsClean reports whether Crush was started with --clean, which keeps its
+// config and data in a scratch directory and reads no system or project
+// config, plugins, skills, context files, or custom commands.
+func IsClean() bool {
+	clean, _ := strconv.ParseBool(os.Getenv("CRUSH_CLEAN"))
+	return clean
+}
+
 // GlobalConfig returns the global configuration file path for the application.
 func GlobalConfig() string {
 	if crushGlobal := os.Getenv("CRUSH_GLOBAL_CONFIG"); crushGlobal != "" {
@@ -1817,12 +1854,16 @@ func ProjectBoundary(dir string) string {
 	return abs
 }
 
-// GlobalSkillsDirs returns the default directories for Agent Skills.
+// GlobalSkillsDirs returns the global directories for Agent Skills:
+// CRUSH_SKILLS_DIR if set, else configured if non-empty, else the defaults.
 // Skills in these directories are auto-discovered and their files can be read
 // without permission prompts.
-func GlobalSkillsDirs() []string {
+func GlobalSkillsDirs(configured []string) []string {
 	if crushSkills := os.Getenv("CRUSH_SKILLS_DIR"); crushSkills != "" {
 		return []string{crushSkills}
+	}
+	if len(configured) > 0 {
+		return configured
 	}
 
 	paths := []string{
