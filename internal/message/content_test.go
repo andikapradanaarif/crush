@@ -541,7 +541,7 @@ func TestReasoningStatesAreDistinct(t *testing.T) {
 	require.True(t, msg.IsStreamingReasoning())
 	require.True(t, msg.HasReasoningAwaitingAnswer())
 
-	msg.FinishThinking()
+	msg.FinishThinking("")
 	require.False(t, msg.IsStreamingReasoning(), "the reasoning block closed")
 	require.True(t, msg.HasReasoningAwaitingAnswer(), "but no answer has arrived yet")
 }
