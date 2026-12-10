@@ -764,7 +764,7 @@ func TestSummarize_RendersVerbatim(t *testing.T) {
 	require.NoError(t, a.Summarize(ctx, sessionID, Model{
 		Model:    model,
 		ModelCfg: config.SelectedModel{Model: "fake-model", Provider: "fake"},
-	}, fantasy.ProviderOptions{}, nil))
+	}, "", fantasy.ProviderOptions{}, nil))
 	require.NotEmpty(t, model.prompts)
 
 	// The summary's input must be the verbatim transcript: a collapsed

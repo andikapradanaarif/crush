@@ -16,6 +16,7 @@ import (
 	"github.com/charmbracelet/crush/internal/agent"
 	"github.com/charmbracelet/crush/internal/app"
 	"github.com/charmbracelet/crush/internal/backend"
+	"github.com/charmbracelet/crush/internal/compaction"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/proto"
@@ -213,14 +214,16 @@ func (c *scriptedCoordinator) CancelAll() {
 	}
 }
 
-func (c *scriptedCoordinator) IsBusy() bool                            { return false }
-func (c *scriptedCoordinator) IsSessionBusy(string) bool               { return false }
-func (c *scriptedCoordinator) QueuedPrompts(string) int                { return 0 }
-func (c *scriptedCoordinator) QueuedPromptsList(string) []string       { return nil }
-func (c *scriptedCoordinator) ClearQueue(string)                       {}
-func (c *scriptedCoordinator) AddNote(string, string)                  {}
-func (c *scriptedCoordinator) Summarize(context.Context, string) error { return nil }
-func (c *scriptedCoordinator) Model() agent.Model                      { return agent.Model{} }
+func (c *scriptedCoordinator) IsBusy() bool                                    { return false }
+func (c *scriptedCoordinator) IsSessionBusy(string) bool                       { return false }
+func (c *scriptedCoordinator) QueuedPrompts(string) int                        { return 0 }
+func (c *scriptedCoordinator) QueuedPromptsList(string) []string               { return nil }
+func (c *scriptedCoordinator) ClearQueue(string)                               {}
+func (c *scriptedCoordinator) AddNote(string, string)                          {}
+func (c *scriptedCoordinator) RestoreSummarize(context.Context, string) error  { return nil }
+func (c *scriptedCoordinator) Summarize(context.Context, string, string) error { return nil }
+func (c *scriptedCoordinator) Model() agent.Model                              { return agent.Model{} }
+
 func (c *scriptedCoordinator) SessionModel(context.Context, string) (agent.Model, error) {
 	return agent.Model{}, nil
 }
@@ -240,6 +243,15 @@ func (c *scriptedCoordinator) SetSessionModelOverride(context.Context, string, c
 func (c *scriptedCoordinator) ClearSessionModelOverride(string) {}
 func (c *scriptedCoordinator) SetHostContext(proto.HostContext) {}
 func (c *scriptedCoordinator) HostContext() proto.HostContext   { return proto.HostContext{} }
+
+func (c *scriptedCoordinator) SummarizePreview(context.Context, string, string) (compaction.Preview, error) {
+	return compaction.Preview{}, nil
+}
+
+func (c *scriptedCoordinator) ConfirmSummarize(context.Context, string, compaction.Preview) error {
+	return nil
+}
+func (c *scriptedCoordinator) DiscardSummarize(context.Context, string, string) error { return nil }
 
 // agentE2EHarness extends the SSE harness with a scripted coordinator
 // wired into the workspace's embedded app.App, so POST /agent drives a

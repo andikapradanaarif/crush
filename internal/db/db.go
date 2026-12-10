@@ -33,11 +33,17 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.countCleanReferentAcceptancesStmt, err = db.PrepareContext(ctx, countCleanReferentAcceptances); err != nil {
 		return nil, fmt.Errorf("error preparing query CountCleanReferentAcceptances: %w", err)
 	}
+	if q.countLedgerEntriesStmt, err = db.PrepareContext(ctx, countLedgerEntries); err != nil {
+		return nil, fmt.Errorf("error preparing query CountLedgerEntries: %w", err)
+	}
 	if q.countUserMessagesBySessionStmt, err = db.PrepareContext(ctx, countUserMessagesBySession); err != nil {
 		return nil, fmt.Errorf("error preparing query CountUserMessagesBySession: %w", err)
 	}
 	if q.createFileStmt, err = db.PrepareContext(ctx, createFile); err != nil {
 		return nil, fmt.Errorf("error preparing query CreateFile: %w", err)
+	}
+	if q.createLedgerEntryStmt, err = db.PrepareContext(ctx, createLedgerEntry); err != nil {
+		return nil, fmt.Errorf("error preparing query CreateLedgerEntry: %w", err)
 	}
 	if q.createMessageStmt, err = db.PrepareContext(ctx, createMessage); err != nil {
 		return nil, fmt.Errorf("error preparing query CreateMessage: %w", err)
@@ -59,6 +65,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.deleteFileStmt, err = db.PrepareContext(ctx, deleteFile); err != nil {
 		return nil, fmt.Errorf("error preparing query DeleteFile: %w", err)
+	}
+	if q.deleteLedgerEntryStmt, err = db.PrepareContext(ctx, deleteLedgerEntry); err != nil {
+		return nil, fmt.Errorf("error preparing query DeleteLedgerEntry: %w", err)
 	}
 	if q.deleteMCPDisabledServerStmt, err = db.PrepareContext(ctx, deleteMCPDisabledServer); err != nil {
 		return nil, fmt.Errorf("error preparing query DeleteMCPDisabledServer: %w", err)
@@ -291,6 +300,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.listLatestSessionFilesStmt, err = db.PrepareContext(ctx, listLatestSessionFiles); err != nil {
 		return nil, fmt.Errorf("error preparing query ListLatestSessionFiles: %w", err)
 	}
+	if q.listLedgerEntriesStmt, err = db.PrepareContext(ctx, listLedgerEntries); err != nil {
+		return nil, fmt.Errorf("error preparing query ListLedgerEntries: %w", err)
+	}
 	if q.listMCPDisabledServersStmt, err = db.PrepareContext(ctx, listMCPDisabledServers); err != nil {
 		return nil, fmt.Errorf("error preparing query ListMCPDisabledServers: %w", err)
 	}
@@ -395,6 +407,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.markSegmentProcessedStmt, err = db.PrepareContext(ctx, markSegmentProcessed); err != nil {
 		return nil, fmt.Errorf("error preparing query MarkSegmentProcessed: %w", err)
+	}
+	if q.maxLedgerSeqStmt, err = db.PrepareContext(ctx, maxLedgerSeq); err != nil {
+		return nil, fmt.Errorf("error preparing query MaxLedgerSeq: %w", err)
 	}
 	if q.mergeFailureFirstSeenStmt, err = db.PrepareContext(ctx, mergeFailureFirstSeen); err != nil {
 		return nil, fmt.Errorf("error preparing query MergeFailureFirstSeen: %w", err)
@@ -509,6 +524,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing countCleanReferentAcceptancesStmt: %w", cerr)
 		}
 	}
+	if q.countLedgerEntriesStmt != nil {
+		if cerr := q.countLedgerEntriesStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing countLedgerEntriesStmt: %w", cerr)
+		}
+	}
 	if q.countUserMessagesBySessionStmt != nil {
 		if cerr := q.countUserMessagesBySessionStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing countUserMessagesBySessionStmt: %w", cerr)
@@ -517,6 +537,11 @@ func (q *Queries) Close() error {
 	if q.createFileStmt != nil {
 		if cerr := q.createFileStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing createFileStmt: %w", cerr)
+		}
+	}
+	if q.createLedgerEntryStmt != nil {
+		if cerr := q.createLedgerEntryStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing createLedgerEntryStmt: %w", cerr)
 		}
 	}
 	if q.createMessageStmt != nil {
@@ -552,6 +577,11 @@ func (q *Queries) Close() error {
 	if q.deleteFileStmt != nil {
 		if cerr := q.deleteFileStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing deleteFileStmt: %w", cerr)
+		}
+	}
+	if q.deleteLedgerEntryStmt != nil {
+		if cerr := q.deleteLedgerEntryStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing deleteLedgerEntryStmt: %w", cerr)
 		}
 	}
 	if q.deleteMCPDisabledServerStmt != nil {
@@ -939,6 +969,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing listLatestSessionFilesStmt: %w", cerr)
 		}
 	}
+	if q.listLedgerEntriesStmt != nil {
+		if cerr := q.listLedgerEntriesStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing listLedgerEntriesStmt: %w", cerr)
+		}
+	}
 	if q.listMCPDisabledServersStmt != nil {
 		if cerr := q.listMCPDisabledServersStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing listMCPDisabledServersStmt: %w", cerr)
@@ -1112,6 +1147,11 @@ func (q *Queries) Close() error {
 	if q.markSegmentProcessedStmt != nil {
 		if cerr := q.markSegmentProcessedStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing markSegmentProcessedStmt: %w", cerr)
+		}
+	}
+	if q.maxLedgerSeqStmt != nil {
+		if cerr := q.maxLedgerSeqStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing maxLedgerSeqStmt: %w", cerr)
 		}
 	}
 	if q.mergeFailureFirstSeenStmt != nil {
@@ -1311,8 +1351,10 @@ type Queries struct {
 	bumpPendingAttributionAttemptsStmt      *sql.Stmt
 	bumpSessionCounterStmt                  *sql.Stmt
 	countCleanReferentAcceptancesStmt       *sql.Stmt
+	countLedgerEntriesStmt                  *sql.Stmt
 	countUserMessagesBySessionStmt          *sql.Stmt
 	createFileStmt                          *sql.Stmt
+	createLedgerEntryStmt                   *sql.Stmt
 	createMessageStmt                       *sql.Stmt
 	createNotebookEntryStmt                 *sql.Stmt
 	createNotebookTagStmt                   *sql.Stmt
@@ -1320,6 +1362,7 @@ type Queries struct {
 	deleteCommandConflictsStmt              *sql.Stmt
 	deleteFailureStmt                       *sql.Stmt
 	deleteFileStmt                          *sql.Stmt
+	deleteLedgerEntryStmt                   *sql.Stmt
 	deleteMCPDisabledServerStmt             *sql.Stmt
 	deleteMCPEnabledServerStmt              *sql.Stmt
 	deleteMessageStmt                       *sql.Stmt
@@ -1397,6 +1440,7 @@ type Queries struct {
 	listHotReadFilesStmt                    *sql.Stmt
 	listLaterTurnEditPathsStmt              *sql.Stmt
 	listLatestSessionFilesStmt              *sql.Stmt
+	listLedgerEntriesStmt                   *sql.Stmt
 	listMCPDisabledServersStmt              *sql.Stmt
 	listMCPEnabledServersStmt               *sql.Stmt
 	listMessagesBySessionStmt               *sql.Stmt
@@ -1432,6 +1476,7 @@ type Queries struct {
 	listUserMessagesBySessionStmt           *sql.Stmt
 	markReferentEventsFoldedStmt            *sql.Stmt
 	markSegmentProcessedStmt                *sql.Stmt
+	maxLedgerSeqStmt                        *sql.Stmt
 	mergeFailureFirstSeenStmt               *sql.Stmt
 	nextSessionStartMillisStmt              *sql.Stmt
 	promoteReferentStmt                     *sql.Stmt
@@ -1472,8 +1517,10 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		bumpPendingAttributionAttemptsStmt:      q.bumpPendingAttributionAttemptsStmt,
 		bumpSessionCounterStmt:                  q.bumpSessionCounterStmt,
 		countCleanReferentAcceptancesStmt:       q.countCleanReferentAcceptancesStmt,
+		countLedgerEntriesStmt:                  q.countLedgerEntriesStmt,
 		countUserMessagesBySessionStmt:          q.countUserMessagesBySessionStmt,
 		createFileStmt:                          q.createFileStmt,
+		createLedgerEntryStmt:                   q.createLedgerEntryStmt,
 		createMessageStmt:                       q.createMessageStmt,
 		createNotebookEntryStmt:                 q.createNotebookEntryStmt,
 		createNotebookTagStmt:                   q.createNotebookTagStmt,
@@ -1481,6 +1528,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		deleteCommandConflictsStmt:              q.deleteCommandConflictsStmt,
 		deleteFailureStmt:                       q.deleteFailureStmt,
 		deleteFileStmt:                          q.deleteFileStmt,
+		deleteLedgerEntryStmt:                   q.deleteLedgerEntryStmt,
 		deleteMCPDisabledServerStmt:             q.deleteMCPDisabledServerStmt,
 		deleteMCPEnabledServerStmt:              q.deleteMCPEnabledServerStmt,
 		deleteMessageStmt:                       q.deleteMessageStmt,
@@ -1558,6 +1606,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		listHotReadFilesStmt:                    q.listHotReadFilesStmt,
 		listLaterTurnEditPathsStmt:              q.listLaterTurnEditPathsStmt,
 		listLatestSessionFilesStmt:              q.listLatestSessionFilesStmt,
+		listLedgerEntriesStmt:                   q.listLedgerEntriesStmt,
 		listMCPDisabledServersStmt:              q.listMCPDisabledServersStmt,
 		listMCPEnabledServersStmt:               q.listMCPEnabledServersStmt,
 		listMessagesBySessionStmt:               q.listMessagesBySessionStmt,
@@ -1593,6 +1642,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		listUserMessagesBySessionStmt:           q.listUserMessagesBySessionStmt,
 		markReferentEventsFoldedStmt:            q.markReferentEventsFoldedStmt,
 		markSegmentProcessedStmt:                q.markSegmentProcessedStmt,
+		maxLedgerSeqStmt:                        q.maxLedgerSeqStmt,
 		mergeFailureFirstSeenStmt:               q.mergeFailureFirstSeenStmt,
 		nextSessionStartMillisStmt:              q.nextSessionStartMillisStmt,
 		promoteReferentStmt:                     q.promoteReferentStmt,

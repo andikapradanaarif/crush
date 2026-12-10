@@ -28,7 +28,6 @@ import (
 	"github.com/charmbracelet/crush/internal/history"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/session"
-	"github.com/charmbracelet/crush/internal/shell"
 	"github.com/stretchr/testify/require"
 	yaml "go.yaml.in/yaml/v4"
 	"gopkg.in/dnaeon/go-vcr.v4/pkg/cassette"
@@ -83,7 +82,7 @@ func TestPatchCoderCassettes(t *testing.T) {
 
 		// Render the new bash description exactly as the test tool list does.
 		perms := permission.NewPermissionService(workingDir, []string{}, nil)
-		bashTool := tools.NewBashTool(nil, perms, workingDir, workingDir, cfg.Config().Options.Attribution, "", cfg.Config().Options.GetMaxBackgroundJobs(), shell.CoreutilsOff, nil, tools.BackgroundJobs{}, nil, nil)
+		bashTool := tools.NewBashTool(nil, perms, workingDir, workingDir, cfg.Config().Options.Attribution, "", cfg.Config().Options.GetMaxBackgroundJobs(), cfg.Config().Options.GetCoreutils(), nil, tools.BackgroundJobs{}, nil, nil)
 		newBashDesc := bashTool.Info().Description
 
 		// Patch every interaction's request body.

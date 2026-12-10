@@ -34,7 +34,7 @@ func TestAgentToolLazyBuildWithMissingProvider(t *testing.T) {
 
 	// The whole tool list for the coder agent must still build.
 	agentCfg := coord.cfg.Config().Agents[config.AgentCoder]
-	built, err := coord.buildTools(context.Background(), agentCfg, false)
+	built, err := coord.buildTools(context.Background(), agentCfg, false, Model{})
 	require.NoError(t, err)
 	var names []string
 	for _, bt := range built {

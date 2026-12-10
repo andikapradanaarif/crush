@@ -8,6 +8,7 @@ import (
 
 	"github.com/charmbracelet/crush/internal/agent"
 	"github.com/charmbracelet/crush/internal/app"
+	"github.com/charmbracelet/crush/internal/compaction"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/proto"
 	"github.com/stretchr/testify/require"
@@ -45,13 +46,22 @@ func (c *busyCoordinator) IsSessionBusy(string) bool               { return fals
 func (c *busyCoordinator) QueuedPrompts(string) int                { return 0 }
 func (c *busyCoordinator) QueuedPromptsList(string) []string       { return nil }
 func (c *busyCoordinator) ClearQueue(string)                       {}
-func (c *busyCoordinator) Summarize(context.Context, string) error {
+func (c *busyCoordinator) Summarize(context.Context, string, string) error {
 	return nil
 }
-func (c *busyCoordinator) Model() agent.Model                            { return agent.Model{} }
-func (c *busyCoordinator) UpdateModels(context.Context) error            { return nil }
-func (c *busyCoordinator) UpdateSummaryModel(context.Context) error      { return nil }
-func (c *busyCoordinator) GenerateTitle(context.Context, string, string) {}
+func (c *busyCoordinator) RestoreSummarize(context.Context, string) error { return nil }
+func (c *busyCoordinator) SummarizePreview(context.Context, string, string) (compaction.Preview, error) {
+	return compaction.Preview{}, nil
+}
+
+func (c *busyCoordinator) ConfirmSummarize(context.Context, string, compaction.Preview) error {
+	return nil
+}
+func (c *busyCoordinator) DiscardSummarize(context.Context, string, string) error { return nil }
+func (c *busyCoordinator) Model() agent.Model                                     { return agent.Model{} }
+func (c *busyCoordinator) UpdateModels(context.Context) error                     { return nil }
+func (c *busyCoordinator) UpdateSummaryModel(context.Context) error               { return nil }
+func (c *busyCoordinator) GenerateTitle(context.Context, string, string)          {}
 func (c *busyCoordinator) SetSessionModelOverride(context.Context, string, config.SelectedModel) error {
 	return nil
 }

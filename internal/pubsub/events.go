@@ -40,6 +40,7 @@ const (
 	PayloadTypePermissionModeChanged  PayloadType = "permission_mode_changed"
 	PayloadTypeToolProgress           PayloadType = "tool_progress"
 	PayloadTypeCatalogsRefreshed      PayloadType = "catalogs_refreshed"
+	PayloadTypeTerminalCall           PayloadType = "terminal_call"
 )
 
 // Payload wraps a discriminated JSON payload with a type tag.
