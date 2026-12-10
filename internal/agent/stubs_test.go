@@ -969,10 +969,10 @@ func TestPreparePrompt_StubGateOnLiveRecall(t *testing.T) {
 
 	history, _ := a.preparePrompt(ctx, msgs, false, false, nil, false)
 	res := renderedResultText(t, history, "tc-view")
-	require.NotContains(t, res, `recall("result:`)
+	require.NotContains(t, res, `notebook_recall("result:`)
 	require.Contains(t, res, "file content line")
 
-	a.tools = csync.NewSliceFrom([]fantasy.AgentTool{&fakeTool{name: "recall"}})
+	a.tools = csync.NewSliceFrom([]fantasy.AgentTool{&fakeTool{name: "notebook_recall"}})
 	history, _ = a.preparePrompt(ctx, msgs, false, false, nil, false)
-	require.Contains(t, renderedResultText(t, history, "tc-view"), `recall("result:tc-view")`)
+	require.Contains(t, renderedResultText(t, history, "tc-view"), `notebook_recall("result:tc-view")`)
 }

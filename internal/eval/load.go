@@ -695,7 +695,7 @@ var generatesEntries = starvationRule{
 
 // notebookRecallTool is internal/agent/tools/notebook's
 // RecallToolName — the package boundary can't import it.
-const notebookRecallTool = "recall"
+const notebookRecallTool = "notebook_recall"
 
 // disablesTool reports whether a resolved disabled_tools value lists
 // name. JSON unmarshals the option as []any; test fixtures may build

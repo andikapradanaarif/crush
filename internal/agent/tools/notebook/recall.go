@@ -16,7 +16,7 @@ import (
 )
 
 // RecallToolName is the name of the recall tool.
-const RecallToolName = "recall"
+const RecallToolName = "notebook_recall"
 
 //go:embed recall.md
 var recallDescription []byte

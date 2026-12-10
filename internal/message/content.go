@@ -248,10 +248,10 @@ const stubHeadLineBytes = 160
 
 // StubText renders the placeholder a stubbed tool result shows in the
 // raw window. Every stub self-labels what was cut, why, and how to
-// recover — recall("result:<tool_call_id>") resolves to the stored
+// recover — notebook_recall("result:<tool_call_id>") resolves to the stored
 // original, which is never rewritten.
 func (m SupersededMark) StubText(tr ToolResult) string {
-	recall := fmt.Sprintf(`recall("result:%s")`, tr.ToolCallID)
+	recall := fmt.Sprintf(`notebook_recall("result:%s")`, tr.ToolCallID)
 	switch m.Kind {
 	case StubKindModified:
 		return fmt.Sprintf("[content of %s is stale — the file changed on disk after this read (turn %d); re-view for current state, or %s for the snapshot]",

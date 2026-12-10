@@ -432,15 +432,15 @@ The following is personal content added by the user that they'd like you to foll
 You have a notebook of past events in this session. Each entry covers
 one specific event (file read, file edit, command, decision).
 
-{{if hasTool .AgentTools "recall"}}- Use the `recall` tool to retrieve full details of any event.
+{{if hasTool .AgentTools "notebook_recall"}}- Use the `notebook_recall` tool to retrieve full details of any event.
   You can search by file name, tag, turn number, event type, or concept.
 {{end}}{{if hasTool .AgentTools "notebook_search"}}- Use `notebook_search` to browse all available entries or filter by
   a query (tag, event type, or text).
-{{end}}{{if hasTool .AgentTools "recall"}}{{if hasTool .AgentTools "view"}}- Entries describe past events; they don't contain a file's
-  current contents — `recall` for event details, `view` for the bytes
+{{end}}{{if hasTool .AgentTools "notebook_recall"}}{{if hasTool .AgentTools "view"}}- Entries describe past events; they don't contain a file's
+  current contents — `notebook_recall` for event details, `view` for the bytes
   you'll modify.
 {{else}}- Entries describe past events; they don't contain a file's
-  current contents — `recall` for event details, re-read the file for
+  current contents — `notebook_recall` for event details, re-read the file for
   the bytes you'll modify.
 {{end}}{{else}}{{if hasTool .AgentTools "view"}}- Entries describe past events; they don't contain a file's
   current contents — `view` for the bytes you'll modify.

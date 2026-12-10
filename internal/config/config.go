@@ -1696,6 +1696,7 @@ func allToolNames() []string {
 		"list_mcp_resources",
 		"read_mcp_resource",
 		"recall",
+		"notebook_recall",
 		"notebook_search",
 	}
 }
@@ -1715,7 +1716,7 @@ func resolveReadOnlyTools(tools []string) []string {
 	// Recall and notebook_search are read-only too — without them the
 	// task agent cannot follow the recall pointers the notebook renders
 	// into its prompts.
-	readOnlyTools := []string{"glob", "grep", "ls", "lsp_call_hierarchy", "lsp_definition", "lsp_symbols", "map", "recall", "notebook_search", "sourcegraph", "view"}
+	readOnlyTools := []string{"glob", "grep", "ls", "lsp_call_hierarchy", "lsp_definition", "lsp_symbols", "map", "notebook_recall", "notebook_search", "sourcegraph", "view"}
 	// filter to only include tools that are in allowedtools (include mode)
 	return filterSlice(tools, readOnlyTools, true)
 }
@@ -1741,9 +1742,9 @@ func resolvePlanTools(tools []string) []string {
 		"lsp_definition",
 		"lsp_symbols",
 		"map",
+		"notebook_recall",
 		"notebook_search",
 		"question",
-		"recall",
 		"sourcegraph",
 		"view",
 	}

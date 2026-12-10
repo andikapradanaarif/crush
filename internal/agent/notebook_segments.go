@@ -1237,9 +1237,9 @@ func (a *sessionAgent) recallVia() string {
 	hasSearch := a.hasTool(notebooktool.SearchToolName)
 	switch {
 	case hasRecall && hasSearch:
-		return " — recallable via recall/notebook_search"
+		return " — recallable via notebook_recall/notebook_search"
 	case hasRecall:
-		return " — recallable via recall"
+		return " — recallable via notebook_recall"
 	case hasSearch:
 		// Search returns titles and tags only — the omitted entries'
 		// content is not recoverable through it, only browsable.

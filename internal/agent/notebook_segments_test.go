@@ -732,17 +732,17 @@ func TestRenderNotebookPrefix_OmittedTurnBreadcrumb(t *testing.T) {
 		return &sessionAgent{tools: csync.NewSliceFrom(tools)}
 	}
 
-	both := render(withTools(&fakeTool{name: "recall"}, &fakeTool{name: "notebook_search"}))
+	both := render(withTools(&fakeTool{name: "notebook_recall"}, &fakeTool{name: "notebook_search"}))
 	require.Contains(t, both, "turns 0 have notebook entries not injected here")
-	require.Contains(t, both, "recallable via recall/notebook_search")
+	require.Contains(t, both, "recallable via notebook_recall/notebook_search")
 
-	recallOnly := render(withTools(&fakeTool{name: "recall"}))
-	require.Contains(t, recallOnly, "recallable via recall]")
+	recallOnly := render(withTools(&fakeTool{name: "notebook_recall"}))
+	require.Contains(t, recallOnly, "recallable via notebook_recall]")
 	require.NotContains(t, recallOnly, "notebook_search")
 
 	searchOnly := render(withTools(&fakeTool{name: "notebook_search"}))
 	require.Contains(t, searchOnly, "browsable via notebook_search]")
-	require.NotContains(t, searchOnly, "recallable via recall")
+	require.NotContains(t, searchOnly, "recallable via notebook_recall")
 
 	// Neither tool: the omission still reports, but with no pointer.
 	none := render(&sessionAgent{})
@@ -762,7 +762,7 @@ func TestRenderNotebookPrefix_TotalEvictionBreadcrumb(t *testing.T) {
 		nbSegEntry("big2", 1, 0, 1, notebook.EventGeneral, "oversized", maxNotebookInjectionTokens+1),
 	}
 	rawMsgs := []message.Message{segUser("go"), segAssistant("work")}
-	a := &sessionAgent{tools: csync.NewSliceFrom([]fantasy.AgentTool{&fakeTool{name: "recall"}})}
+	a := &sessionAgent{tools: csync.NewSliceFrom([]fantasy.AgentTool{&fakeTool{name: "notebook_recall"}})}
 	prefix, _, covered := a.renderNotebookPrefix(t.Context(), "sess", entries, rawMsgs,
 		segmentKey{turn: 2, segment: 0}, segmentKey{turn: 0, segment: 0}, nil, selectionInput{}, nil, a.recallVia())
 
@@ -1007,7 +1007,7 @@ func TestPrefixFingerprint_SelectionInputs(t *testing.T) {
 
 	// The tool palette changes the hash — a reload dropping recall
 	// must not serve a cached prefix that still points at it.
-	require.NotEqual(t, fp, prefixFingerprint(100, segmentKey{turn: 1, segment: 2}, segmentKey{turn: 1, segment: 1}, entries, refs, base, " — recallable via recall"))
+	require.NotEqual(t, fp, prefixFingerprint(100, segmentKey{turn: 1, segment: 2}, segmentKey{turn: 1, segment: 1}, entries, refs, base, " — recallable via notebook_recall"))
 }
 
 func TestNotebookPrefix_SeedsRenderAtBoundaryZero(t *testing.T) {

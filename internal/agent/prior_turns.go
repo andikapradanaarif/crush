@@ -20,7 +20,7 @@ import (
 // completed, fully covered turns as minimal stub pairs: structure —
 // IDs, roles, pairing — is preserved and only the content is
 // replaced. Collapse is a pure render-time transform; stored events
-// are never rewritten, so recall("result:<id>") still resolves the
+// are never rewritten, so notebook_recall("result:<id>") still resolves the
 // original. Under "digest" each finished turn additionally
 // consolidates into a granularity:turn notebook entry at run end —
 // see notebook_digest.go and docs/design/TURN_DIGEST.md. Under
@@ -200,7 +200,7 @@ func foldLabel(turn, seg int64) string {
 // collapsed span. It must stay a valid JSON object — providers
 // (Anthropic tool_use.input, Gemini args) reject prose — so the label
 // rides inside the payload rather than replacing it. For file-write
-// calls the payload was the input itself — recall("result:<id>")
+// calls the payload was the input itself — notebook_recall("result:<id>")
 // cannot recover it — so the stub names the real recovery path:
 // re-viewing the file. Other calls (reads, and bash mutations whose
 // output remains recallable) keep the generic marker, and digest
@@ -226,12 +226,12 @@ func collapsedCallInput(mode string, label string, write bool) string {
 // re-view and qualifies what recall holds.
 func collapsedResultText(mode string, label string, toolCallID string, write bool) string {
 	if write {
-		return fmt.Sprintf("[%s — collapsed; write args dropped — re-view the file to reconstruct; recall(\"result:%s\") holds only the confirmation]", label, toolCallID)
+		return fmt.Sprintf("[%s — collapsed; write args dropped — re-view the file to reconstruct; notebook_recall(\"result:%s\") holds only the confirmation]", label, toolCallID)
 	}
 	if mode == priorTurnsDigest {
-		return fmt.Sprintf("[%s — consolidated in turn digest; recall(\"result:%s\") recovers the stored result, capped]", label, toolCallID)
+		return fmt.Sprintf("[%s — consolidated in turn digest; notebook_recall(\"result:%s\") recovers the stored result, capped]", label, toolCallID)
 	}
-	return fmt.Sprintf("[%s — collapsed; recall(\"result:%s\") recovers the stored result, capped]", label, toolCallID)
+	return fmt.Sprintf("[%s — collapsed; notebook_recall(\"result:%s\") recovers the stored result, capped]", label, toolCallID)
 }
 
 // collapseAssistantForTurn returns m with prior-turn detail removed:

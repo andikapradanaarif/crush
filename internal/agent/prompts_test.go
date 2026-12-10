@@ -104,30 +104,30 @@ func TestCoderPrompt_NotebookToolGating(t *testing.T) {
 
 	full := render()
 	require.Contains(t, full, "# Context Notebook")
-	require.Contains(t, full, "Use the `recall` tool")
+	require.Contains(t, full, "Use the `notebook_recall` tool")
 	require.Contains(t, full, "Use `notebook_search`")
-	require.Contains(t, norm(full), "`recall` for event details, `view` for the bytes you'll modify.")
+	require.Contains(t, norm(full), "`notebook_recall` for event details, `view` for the bytes you'll modify.")
 	require.NotContains(t, full, "16x")
 
-	noRecall := render("recall")
+	noRecall := render("notebook_recall")
 	require.Contains(t, noRecall, "# Context Notebook")
 	require.Contains(t, noRecall, "Use `notebook_search`")
-	require.NotContains(t, noRecall, "`recall`")
+	require.NotContains(t, noRecall, "`notebook_recall`")
 	require.Contains(t, norm(noRecall), "`view` for the bytes you'll modify.")
 
-	neither := render("recall", "notebook_search")
+	neither := render("notebook_recall", "notebook_search")
 	require.Contains(t, neither, "# Context Notebook")
-	require.NotContains(t, neither, "`recall`")
+	require.NotContains(t, neither, "`notebook_recall`")
 	require.NotContains(t, neither, "`notebook_search`")
 
 	// The fallback branches must degrade tool-agnostically too —
 	// naming `view` when it's disabled would be the same dead pointer.
-	noRecallNoView := render("recall", "view")
+	noRecallNoView := render("notebook_recall", "view")
 	require.Contains(t, norm(noRecallNoView), "re-read the file for the bytes you'll modify.")
 	require.NotContains(t, noRecallNoView, "use `view`")
 
 	recallNoView := render("view")
-	require.Contains(t, norm(recallNoView), "`recall` for event details, re-read the file for the bytes you'll modify.")
+	require.Contains(t, norm(recallNoView), "`notebook_recall` for event details, re-read the file for the bytes you'll modify.")
 	require.NotContains(t, recallNoView, "`view` for the bytes")
 }
 

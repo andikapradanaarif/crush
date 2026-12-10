@@ -1651,7 +1651,7 @@ func (c *coordinator) buildAgentWithModels(ctx context.Context, ready *errgroup.
 	}
 
 	// Prior-turn collapse and supersession stubs both print
-	// recall("result:<id>") recovery pointers, so they need the
+	// notebook_recall("result:<id>") recovery pointers, so they need the
 	// notebook AND the recall tool — disabling either via config or
 	// disabled_tools would leave dead pointers in the prompt.
 	// Summarize mode renders the entries inline, so it needs only the
