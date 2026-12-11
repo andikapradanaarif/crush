@@ -244,7 +244,7 @@ func describeToolCall(tc message.ToolCall, result *message.ToolResult) string {
 
 // fileTags returns the file: tags for path: the project-relative path
 // as the primary, unambiguous tag, plus the basename as an alias so
-// recall("file:name.go") and basename-keyed consumers keep matching.
+// notebook_recall("file:name.go") and basename-keyed consumers keep matching.
 // An absolute path outside workDir — or any path when workDir is
 // empty — falls back to the basename alone.
 func fileTags(path, workDir string) []string {

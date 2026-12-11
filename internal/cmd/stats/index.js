@@ -466,7 +466,7 @@ if (stats.pruning && stats.pruning.stubbed_results > 0) {
       ${formatNumber(stats.pruning.stubbed_results)} tool results rendered as stubs —
       ${formatBytes(stats.pruning.saved_bytes)} kept out of the raw context window across
       ${formatNumber(stats.pruning.sessions)} sessions. Originals stay recoverable via
-      recall("result:&lt;tool_call_id&gt;").
+      notebook_recall("result:&lt;tool_call_id&gt;").
     </p>
     <div style="overflow-x: auto">
       <table>
