@@ -24,7 +24,7 @@
   failures, webhooks, and more, acting on them without you typing a thing
 - **Works Everywhere:** first-class support in every terminal on macOS, Linux,
   Windows (PowerShell and WSL), Android, FreeBSD, OpenBSD, and NetBSD
-- **Industrial Grade:** built on the Charm ecosystem, powering 25k+
+- **Industrial Grade:** built on the Charm ecosystem, powering 40k+
   applications, from leading open source projects to business-critical
   infrastructure
 
@@ -57,8 +57,6 @@ AGENTS.md) and is not a sign you installed the wrong thing.
 <details>
 <summary><strong>Upstream install methods</strong> — these install <em>upstream</em> crush, not this fork</summary>
 
-Use a package manager:
-
 ```bash
 # Homebrew
 brew install charmbracelet/tap/crush
@@ -69,141 +67,18 @@ npm install -g @charmland/crush
 # Arch Linux (btw)
 yay -S crush
 
-# Nix
-nix run github:numtide/nix-ai-tools#crush
+# Windows (Winget)
+winget install charmbracelet.crush
 
 # FreeBSD
 pkg install crush
-```
 
-Windows users:
-
-```bash
-# Winget
-winget install charmbracelet.crush
-
-# Scoop
-scoop bucket add charm https://github.com/charmbracelet/scoop-bucket.git
-scoop install crush
-```
-
-<details>
-<summary><strong>Nix (NUR)</strong></summary>
-
-Crush is available via the official Charm
-[NUR](https://github.com/nix-community/NUR) in `nur.repos.charmbracelet.crush`,
-which is the most up-to-date way to get Crush in Nix.
-
-You can also try out Crush via the NUR with `nix-shell`:
-
-```bash
-# Add the NUR channel.
-nix-channel --add https://github.com/nix-community/NUR/archive/main.tar.gz nur
-nix-channel --update
-
-# Get Crush in a Nix shell.
-nix-shell -p '(import <nur> { pkgs = import <nixpkgs> {}; }).repos.charmbracelet.crush'
-```
-
-### NixOS & Home Manager Module Usage via NUR
-
-Crush provides NixOS and Home Manager modules via NUR. You can use these modules
-directly in your flake by importing them from NUR. Since it auto detects whether
-it's a home manager or nixos context you can use the import the exact same way
-:)
-
-```nix
-{
-  inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    nur.url = "github:nix-community/NUR";
-  };
-
-  outputs = { self, nixpkgs, nur, ... }: {
-    nixosConfigurations.your-hostname = nixpkgs.lib.nixosSystem {
-      system = "x86_64-linux";
-      modules = [
-        nur.modules.nixos.default
-        nur.repos.charmbracelet.modules.crush
-        {
-          programs.crush = {
-            enable = true;
-            settings = {
-              providers = {
-                openai = {
-                  id = "openai";
-                  name = "OpenAI";
-                  base_url = "https://api.openai.com/v1";
-                  type = "openai";
-                  api_key = "sk-fake123456789abcdef...";
-                  models = [
-                    {
-                      id = "gpt-5.6-sol";
-                      name = "GPT-5.6 Sol";
-                    }
-                  ];
-                };
-              };
-              lsp = {
-                go = { command = "gopls"; enabled = true; };
-                nix = { command = "nil"; enabled = true; };
-              };
-              options = {
-                context_paths = [ "/etc/nixos/configuration.nix" ];
-                tui = { compact_mode = true; };
-                debug = false;
-              };
-            };
-          };
-        }
-      ];
-    };
-  };
-}
-```
-
-</details>
-
-<details>
-<summary><strong>Debian/Ubuntu</strong></summary>
-
-```bash
-sudo mkdir -p /etc/apt/keyrings
-curl -fsSL https://repo.charm.sh/apt/gpg.key | sudo gpg --dearmor -o /etc/apt/keyrings/charm.gpg
-echo "deb [signed-by=/etc/apt/keyrings/charm.gpg] https://repo.charm.sh/apt/ * *" | sudo tee /etc/apt/sources.list.d/charm.list
-sudo apt update && sudo apt install crush
-```
-
-</details>
-
-<details>
-<summary><strong>Fedora/RHEL</strong></summary>
-
-```bash
-echo '[charm]
-name=Charm
-baseurl=https://repo.charm.sh/yum/
-enabled=1
-gpgcheck=1
-gpgkey=https://repo.charm.sh/yum/gpg.key' | sudo tee /etc/yum.repos.d/charm.repo
-sudo yum install crush
-```
-
-</details>
-
-Or, download it:
-
-- [Packages][releases] are available in Debian and RPM formats
-- [Binaries][releases] are available for Linux, macOS, Windows, FreeBSD,
-  OpenBSD, and NetBSD
-
-[releases]: https://github.com/charmbracelet/crush/releases
-
-Or just install it with Go:
-
-```
+# Go
 go install github.com/charmbracelet/crush@latest
 ```
+
+Nix, Debian/Ubuntu, Fedora/RHEL, Scoop, binaries, and more are covered in the
+[installation guide](https://crush.charm.land/installation).
 
 On illumos (OpenIndiana, OmniOS), the command above works as-is. Only native OS
 notifications are unavailable there; terminal-based notifications (OSC) and the
@@ -255,7 +130,7 @@ Everything else lives at [crush.charm.land](https://crush.charm.land):
   with a Bash script
 - [Advanced](https://crush.charm.land/advanced/sessions): sessions, logging,
   metrics, and provider updates
-- [Server](https://crush.charm.land/server/index): client/server mode and its
+- [Server](https://crush.charm.land/server): client/server mode and its
   HTTP API
 - [Reference](https://crush.charm.land/reference/cli): CLI and environment
   variables
@@ -263,9 +138,16 @@ Everything else lives at [crush.charm.land](https://crush.charm.land):
 Crush also ships with a builtin skill for configuring itself, so most of the
 time you can just tell it what you want.
 
+### By the Way
+
+Is there a provider you’d like to see in Crush? Is there an existing model that
+needs an update?
+
 Crush’s default model listing is managed in
 [Catwalk](https://github.com/charmbracelet/catwalk), a community-supported, open
 source repository of Crush-compatible models, and you’re welcome to contribute.
+
+<a href="https://github.com/charmbracelet/catwalk"><img width="174" height="174" alt="Catwalk Badge" src="https://github.com/user-attachments/assets/9e5bb360-218d-4f87-905c-3d8515fcab0a" /></a>
 
 ## Contributing
 

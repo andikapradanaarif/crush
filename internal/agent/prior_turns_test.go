@@ -183,7 +183,7 @@ func TestPreparePrompt_NoCollapseWithoutRecall(t *testing.T) {
 	// come from the recall gate, not an empty collapse set.
 	require.NotEmpty(t, collapse.Set)
 	res := renderedResultText(t, history, "tc-bash")
-	require.NotContains(t, res, `recall("result:`)
+	require.NotContains(t, res, `notebook_recall("result:`)
 	require.Contains(t, res, "file content line")
 	call := renderedCall(t, history, "tc-bash")
 	require.NotContains(t, call.Input, "_collapsed")
@@ -213,7 +213,7 @@ func TestPreparePrompt_CollapsesCoveredPriorTurn(t *testing.T) {
 	// pointer — never claiming a digest exists.
 	res := renderedResultText(t, history, "tc-bash")
 	require.Contains(t, res, "prior turn 0")
-	require.Contains(t, res, `recall("result:tc-bash")`)
+	require.Contains(t, res, `notebook_recall("result:tc-bash")`)
 	require.NotContains(t, res, "file content line")
 
 	// The stub is informational — the replaced result's IsError flag
@@ -570,7 +570,7 @@ func TestBuildAgent_PriorTurnsCoercesWhenRecallDisabled(t *testing.T) {
 	coord := newSummaryTestCoordinator(t, `{
   "options": {"disable_default_providers": true, "disable_provider_auto_update": true,
     "notebook_enabled": true, "notebook_prior_turns": "stub", "notebook_stub_superseded": true,
-    "disabled_tools": ["recall"]},
+    "disabled_tools": ["notebook_recall"]},
   "providers": {"mock": {"id": "mock", "name": "Mock", "type": "openai",
     "base_url": "http://127.0.0.1:9/v1", "api_key": "test-key",
     "models": [{"id": "mock-model", "name": "Mock", "context_window": 8192, "default_max_tokens": 128}]}},
@@ -628,17 +628,17 @@ func TestPreparePrompt_WriteClassStubText(t *testing.T) {
 	editRes := renderedResultText(t, history, "tc-edit")
 	require.Contains(t, editRes, "prior turn 0")
 	require.Contains(t, editRes, "re-view the file")
-	require.Contains(t, editRes, `recall("result:tc-edit") holds only the confirmation`)
+	require.Contains(t, editRes, `notebook_recall("result:tc-edit") holds only the confirmation`)
 
 	// Read-class keeps the generic marker and the recall pointer.
 	require.JSONEq(t, `{"_collapsed":"prior turn 0"}`, renderedCall(t, history, "tc-view").Input)
-	require.Contains(t, renderedResultText(t, history, "tc-view"), `recall("result:tc-view")`)
+	require.Contains(t, renderedResultText(t, history, "tc-view"), `notebook_recall("result:tc-view")`)
 
 	// A mutating bash call is mutating but not file-write — there is
 	// no single file to re-view, and its output stays recallable, so
 	// it keeps the generic marker and pointer.
 	require.JSONEq(t, `{"_collapsed":"prior turn 0"}`, renderedCall(t, history, "tc-rm").Input)
-	require.Contains(t, renderedResultText(t, history, "tc-rm"), `recall("result:tc-rm")`)
+	require.Contains(t, renderedResultText(t, history, "tc-rm"), `notebook_recall("result:tc-rm")`)
 }
 
 func TestRecordCollapsedTurns_PersistsAndDedupes(t *testing.T) {
@@ -764,7 +764,7 @@ func TestSummarize_RendersVerbatim(t *testing.T) {
 	require.NoError(t, a.Summarize(ctx, sessionID, Model{
 		Model:    model,
 		ModelCfg: config.SelectedModel{Model: "fake-model", Provider: "fake"},
-	}, fantasy.ProviderOptions{}, nil))
+	}, "", fantasy.ProviderOptions{}, nil))
 	require.NotEmpty(t, model.prompts)
 
 	// The summary's input must be the verbatim transcript: a collapsed
@@ -851,7 +851,7 @@ func TestPreparePrompt_SummarizeCollapsesToEntries(t *testing.T) {
 	// content — echoEntryGen embeds the tool result body.
 	require.Contains(t, text, "[Summary of turn 0]")
 	require.Contains(t, text, "file content line")
-	require.NotContains(t, text, `recall("result:`)
+	require.NotContains(t, text, `notebook_recall("result:`)
 
 	// Every executable part is gone — calls and results drop
 	// together, provider-executed included.
@@ -1349,7 +1349,7 @@ func TestPreparePrompt_FoldSegmentsCollapsesInsideOpenTurn(t *testing.T) {
 	// carries the same recall pointer contract as the turn fold.
 	res := renderedResultText(t, history, "tc-task-a")
 	require.Contains(t, res, "prior segment 0 of turn 0")
-	require.Contains(t, res, `recall("result:tc-task-a")`)
+	require.Contains(t, res, `notebook_recall("result:tc-task-a")`)
 	require.NotContains(t, res, "step payload")
 	call := renderedCall(t, history, "tc-task-a")
 	require.JSONEq(t, `{"_collapsed":"prior segment 0 of turn 0"}`, call.Input)
@@ -1436,6 +1436,6 @@ func TestPreparePrompt_FoldSegmentsWriteArgs(t *testing.T) {
 		call.Input)
 	res := renderedResultText(t, history, "tc-write")
 	require.Contains(t, res, "write args dropped — re-view the file")
-	require.Contains(t, res, `recall("result:tc-write")`)
+	require.Contains(t, res, `notebook_recall("result:tc-write")`)
 	require.Contains(t, res, "holds only the confirmation")
 }

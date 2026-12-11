@@ -13,6 +13,7 @@ import (
 	"charm.land/fantasy/providers/bedrock"
 	"charm.land/fantasy/providers/openaicompat"
 	"github.com/charmbracelet/crush/internal/agent/prompt"
+	"github.com/charmbracelet/crush/internal/compaction"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/discover"
 	"github.com/stretchr/testify/assert"
@@ -38,20 +39,31 @@ func (m *mockSessionAgent) Model() Model                                    { re
 func (m *mockSessionAgent) SetModels(large, small Model)                    {}
 func (m *mockSessionAgent) SetTools(tools []fantasy.AgentTool)              {}
 func (m *mockSessionAgent) SetSystemPrompt(systemPrompt prompt.BuiltPrompt) {}
+
 func (m *mockSessionAgent) Cancel(sessionID string) {
 	m.cancelled = append(m.cancelled, sessionID)
 }
-func (m *mockSessionAgent) CancelAll()                                  {}
-func (m *mockSessionAgent) HasActiveTurn(sessionID string) bool         { return false }
-func (m *mockSessionAgent) HasPendingWork(sessionID string) bool        { return false }
-func (m *mockSessionAgent) IsBusy() bool                                { return false }
-func (m *mockSessionAgent) QueuedPrompts(sessionID string) int          { return 0 }
-func (m *mockSessionAgent) QueuedPromptsList(sessionID string) []string { return nil }
-func (m *mockSessionAgent) ClearQueue(sessionID string)                 {}
-func (m *mockSessionAgent) AddNote(sessionID, text string)              {}
-func (m *mockSessionAgent) Summarize(context.Context, string, Model, fantasy.ProviderOptions, func(context.Context, *fantasy.ProviderError) error) error {
+func (m *mockSessionAgent) CancelAll()                                     {}
+func (m *mockSessionAgent) HasActiveTurn(sessionID string) bool            { return false }
+func (m *mockSessionAgent) HasPendingWork(sessionID string) bool           { return false }
+func (m *mockSessionAgent) IsBusy() bool                                   { return false }
+func (m *mockSessionAgent) QueuedPrompts(sessionID string) int             { return 0 }
+func (m *mockSessionAgent) QueuedPromptsList(sessionID string) []string    { return nil }
+func (m *mockSessionAgent) ClearQueue(sessionID string)                    {}
+func (m *mockSessionAgent) AddNote(sessionID, text string)                 {}
+func (m *mockSessionAgent) RestoreSummarize(context.Context, string) error { return nil }
+func (m *mockSessionAgent) SummarizePreview(context.Context, string, Model, string, fantasy.ProviderOptions, func(context.Context, *fantasy.ProviderError) error) (compaction.Preview, error) {
+	return compaction.Preview{}, nil
+}
+
+func (m *mockSessionAgent) ConfirmSummarize(context.Context, string, compaction.Preview) error {
 	return nil
 }
+func (m *mockSessionAgent) DiscardSummarize(context.Context, string, string) error { return nil }
+func (m *mockSessionAgent) Summarize(context.Context, string, Model, string, fantasy.ProviderOptions, func(context.Context, *fantasy.ProviderError) error) error {
+	return nil
+}
+
 func (m *mockSessionAgent) GenerateTitle(context.Context, string, string) {}
 
 // newTestCoordinator creates a minimal coordinator for unit testing runSubAgent.

@@ -648,7 +648,7 @@ func TestBuildSummaryPromptCarriesPlanStructure(t *testing.T) {
 			ID: "i2", Key: "impl", Content: "implement it", Status: session.PlanItemCompleted,
 			DependsOn: []string{"i1"}, EvidenceChecks: []string{"verify:build"},
 		},
-	})
+	}, "", "", "", "")
 	require.Contains(t, prompt, "key: setup")
 	require.Contains(t, prompt, "depends_on: setup")
 	require.Contains(t, prompt, "checks: verify:build")
@@ -672,7 +672,7 @@ func BenchmarkBuildSummaryPrompt(b *testing.B) {
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for range b.N {
-				_ = buildSummaryPrompt(todos)
+				_ = buildSummaryPrompt(todos, "", "", "", "")
 			}
 		})
 	}

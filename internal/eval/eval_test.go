@@ -1409,14 +1409,14 @@ func TestValidateExperiment_PriorTurnsModeStarvation(t *testing.T) {
 	require.Error(t, ValidateExperiment(mk(map[string]any{
 		"notebook_enabled":     true,
 		"notebook_prior_turns": "stub",
-		"disabled_tools":       []any{"recall"},
+		"disabled_tools":       []any{"notebook_recall"},
 	})))
 
 	// summarize renders entries inline — no recall tool needed.
 	require.NoError(t, ValidateExperiment(mk(map[string]any{
 		"notebook_enabled":     true,
 		"notebook_prior_turns": "summarize",
-		"disabled_tools":       []any{"recall"},
+		"disabled_tools":       []any{"notebook_recall"},
 	})))
 }
 
@@ -1597,8 +1597,8 @@ func TestValidateExperiment_RecallDisabledStarvation(t *testing.T) {
 	// recalls.* counters need the recall tool — disabling it starves
 	// them. disabled_tools may arrive as []any (JSON) or []string
 	// (fixtures) — disablesTool handles both.
-	require.Error(t, ValidateExperiment(mk([]any{"recall"})))
-	require.Error(t, ValidateExperiment(mk([]string{"recall"})))
+	require.Error(t, ValidateExperiment(mk([]any{"notebook_recall"})))
+	require.Error(t, ValidateExperiment(mk([]string{"notebook_recall"})))
 	require.NoError(t, ValidateExperiment(mk([]any{"bash"})))
 }
 

@@ -41,6 +41,13 @@ func pressureMargin(outputReserve int64) int64 {
 	return outputReserve + pressureParallelResults*int64(toolResultMaxContentBytes/4)
 }
 
+const (
+	// Constants for auto-summarization thresholds.
+	largeContextWindowThreshold = 200_000
+	largeContextWindowBuffer    = 20_000
+	smallContextWindowRatio     = 0.2
+)
+
 // summarizeThreshold is the auto-summarize trigger's remaining-window
 // reserve — the trigger engages when cw - tokens <= threshold. Small
 // windows keep the proportional rule: it approximates output headroom

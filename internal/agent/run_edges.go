@@ -1974,7 +1974,7 @@ func burnWatchRetrySection(t *edgeTrigger) string {
 		"Escalate with ONE question-tool call — a single_choice question presenting the run state above and "+
 		"asking how to proceed, with choices covering continue as-is, replan toward a concrete write target, and "+
 		"stop. If the user cannot answer, proceed with your stated-best option.",
-		burnWatchPrefix, humanTokens(t.inputTokens), len(t.steps), escalationHandoffSection(t))
+		burnWatchPrefix, edgeTokens(t.inputTokens), len(t.steps), escalationHandoffSection(t))
 }
 
 // burnWatchAssumption is the headless degrade line — the run spent
@@ -1983,7 +1983,7 @@ func burnWatchRetrySection(t *edgeTrigger) string {
 func burnWatchAssumption(t *edgeTrigger) string {
 	return fmt.Sprintf("Burn-watch: %s over %d steps with no file writes — "+
 		"assuming the exploration was intended and continuing.",
-		humanTokens(t.inputTokens), len(t.steps))
+		edgeTokens(t.inputTokens), len(t.steps))
 }
 
 // burnWatchExhaustNote renders the budget-exhausted line for a
@@ -1992,12 +1992,13 @@ func burnWatchAssumption(t *edgeTrigger) string {
 // message.
 func burnWatchExhaustNote(t *edgeTrigger, attempts int) string {
 	return fmt.Sprintf("Spent %s over %d steps with no writes after %d attempt(s).",
-		humanTokens(t.inputTokens), len(t.steps), attempts)
+		edgeTokens(t.inputTokens), len(t.steps), attempts)
 }
 
-// humanTokens renders a token count compactly for prompt and note
-// text — 200000 becomes "200K tokens".
-func humanTokens(n int64) string {
+// edgeTokens renders a token count compactly for prompt and note
+// text — 200000 becomes "200K tokens". Named distinctly from the
+// compaction readout's humanTokens, which formats without the suffix.
+func edgeTokens(n int64) string {
 	if n >= 1000 {
 		return fmt.Sprintf("%dK tokens", n/1000)
 	}

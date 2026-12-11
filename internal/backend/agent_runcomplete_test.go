@@ -9,6 +9,7 @@ import (
 	"charm.land/fantasy"
 	"github.com/charmbracelet/crush/internal/agent"
 	"github.com/charmbracelet/crush/internal/app"
+	"github.com/charmbracelet/crush/internal/compaction"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/proto"
@@ -46,7 +47,8 @@ func (c *errorCoordinator) QueuedPrompts(string) int                          { 
 func (c *errorCoordinator) QueuedPromptsList(string) []string                 { return nil }
 func (c *errorCoordinator) ClearQueue(string)                                 {}
 func (c *errorCoordinator) AddNote(string, string)                            {}
-func (c *errorCoordinator) Summarize(context.Context, string) error           { return nil }
+func (c *errorCoordinator) Summarize(context.Context, string, string) error   { return nil }
+func (c *errorCoordinator) RestoreSummarize(context.Context, string) error    { return nil }
 func (c *errorCoordinator) Model() agent.Model                                { return agent.Model{} }
 func (c *errorCoordinator) UpdateModels(context.Context) error                { return nil }
 func (c *errorCoordinator) UpdateSummaryModel(context.Context) error          { return nil }
@@ -60,6 +62,15 @@ func (c *errorCoordinator) SetSessionModelOverride(context.Context, string, conf
 func (c *errorCoordinator) ClearSessionModelOverride(string) {}
 func (c *errorCoordinator) SetHostContext(proto.HostContext) {}
 func (c *errorCoordinator) HostContext() proto.HostContext   { return proto.HostContext{} }
+
+func (c *errorCoordinator) SummarizePreview(context.Context, string, string) (compaction.Preview, error) {
+	return compaction.Preview{}, nil
+}
+
+func (c *errorCoordinator) ConfirmSummarize(context.Context, string, compaction.Preview) error {
+	return nil
+}
+func (c *errorCoordinator) DiscardSummarize(context.Context, string, string) error { return nil }
 
 func (c *errorCoordinator) SessionModel(context.Context, string) (agent.Model, error) {
 	return agent.Model{}, nil

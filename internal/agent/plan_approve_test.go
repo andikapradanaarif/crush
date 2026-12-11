@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/charmbracelet/crush/internal/agent/prompt"
+	"github.com/charmbracelet/crush/internal/compaction"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/params"
@@ -249,6 +250,15 @@ func (s *busyStubAgent) QueuedPromptsList(string) []string             { return 
 func (s *busyStubAgent) ClearQueue(string)                             {}
 func (s *busyStubAgent) Model() Model                                  { return Model{} }
 func (s *busyStubAgent) GenerateTitle(context.Context, string, string) {}
-func (s *busyStubAgent) Summarize(context.Context, string, Model, fantasy.ProviderOptions, func(context.Context, *fantasy.ProviderError) error) error {
+func (s *busyStubAgent) Summarize(context.Context, string, Model, string, fantasy.ProviderOptions, func(context.Context, *fantasy.ProviderError) error) error {
 	return nil
 }
+func (s *busyStubAgent) RestoreSummarize(context.Context, string) error { return nil }
+func (s *busyStubAgent) SummarizePreview(context.Context, string, Model, string, fantasy.ProviderOptions, func(context.Context, *fantasy.ProviderError) error) (compaction.Preview, error) {
+	return compaction.Preview{}, nil
+}
+
+func (s *busyStubAgent) ConfirmSummarize(context.Context, string, compaction.Preview) error {
+	return nil
+}
+func (s *busyStubAgent) DiscardSummarize(context.Context, string, string) error { return nil }

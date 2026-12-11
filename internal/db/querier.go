@@ -24,12 +24,14 @@ type Querier interface {
 	// mirrors ReferentEpisodeOutcome in cmdlog/rates.go -- a precedence
 	// change must move both sites.
 	CountCleanReferentAcceptances(ctx context.Context, arg CountCleanReferentAcceptancesParams) (int64, error)
+	CountLedgerEntries(ctx context.Context, sessionID string) (int64, error)
 	// Absolute user-turn ordinal source for edge_firings.turn_seq - the
 	// bounded prompt-history query above can't serve it (DESC LIMIT 200
 	// yields no ASC ordinal past 200 and same-second created_at ties are
 	// ambiguous).
 	CountUserMessagesBySession(ctx context.Context, sessionID string) (int64, error)
 	CreateFile(ctx context.Context, arg CreateFileParams) (File, error)
+	CreateLedgerEntry(ctx context.Context, arg CreateLedgerEntryParams) (int64, error)
 	CreateMessage(ctx context.Context, arg CreateMessageParams) (Message, error)
 	CreateNotebookEntry(ctx context.Context, arg CreateNotebookEntryParams) (NotebookEntry, error)
 	CreateNotebookTag(ctx context.Context, arg CreateNotebookTagParams) error
@@ -41,6 +43,7 @@ type Querier interface {
 	DeleteCommandConflicts(ctx context.Context, arg DeleteCommandConflictsParams) error
 	DeleteFailure(ctx context.Context, signature string) error
 	DeleteFile(ctx context.Context, id string) error
+	DeleteLedgerEntry(ctx context.Context, id string) error
 	DeleteMCPDisabledServer(ctx context.Context, name string) error
 	DeleteMCPEnabledServer(ctx context.Context, name string) error
 	DeleteMessage(ctx context.Context, id string) error
@@ -234,6 +237,7 @@ type Querier interface {
 	// ancient rows; the stale flag already discounts those.
 	ListLaterTurnEditPaths(ctx context.Context, arg ListLaterTurnEditPathsParams) ([]ListLaterTurnEditPathsRow, error)
 	ListLatestSessionFiles(ctx context.Context, sessionID string) ([]File, error)
+	ListLedgerEntries(ctx context.Context, sessionID string) ([]CompactionLedger, error)
 	ListMCPDisabledServers(ctx context.Context) ([]string, error)
 	ListMCPEnabledServers(ctx context.Context) ([]string, error)
 	// created_at has one-second resolution, so rowid breaks same-second
@@ -412,6 +416,7 @@ type Querier interface {
 	// Stamp the fold's membership mark on the ids this pass counted.
 	MarkReferentEventsFolded(ctx context.Context, ids []int64) error
 	MarkSegmentProcessed(ctx context.Context, arg MarkSegmentProcessedParams) error
+	MaxLedgerSeq(ctx context.Context, sessionID string) (int64, error)
 	// A claimed row colliding with an already-partitioned twin keeps the
 	// twin (fresher provenance) but the failure's true age survives --
 	// the caller passes min(twin.first_seen, legacy.first_seen).
