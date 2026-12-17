@@ -312,10 +312,7 @@ func (m *BackgroundShellManager) Jobs(scope JobScope) []*BackgroundShell {
 		}
 	}
 	slices.SortFunc(jobs, func(a, b *BackgroundShell) int {
-		if c := a.StartedAt.Compare(b.StartedAt); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.seq, b.seq)
+		return cmp.Or(a.StartedAt.Compare(b.StartedAt), cmp.Compare(a.seq, b.seq))
 	})
 	return jobs
 }

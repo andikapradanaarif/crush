@@ -293,6 +293,7 @@ var optionSpecs = map[string]optionSpec{
 	"notebook-hydration":       {jsonKey: "notebook_hydration", kind: optBool},
 	"pinentry-integrated":      {jsonKey: "pinentry_integrated", kind: optBool},
 	"save-plans":               {jsonKey: "save_plans", kind: optBool},
+	"redact-secrets":           {jsonKey: "redact_secrets", kind: optBool},
 
 	"cache-warming": {jsonKey: "cache_warming", kind: optBool},
 

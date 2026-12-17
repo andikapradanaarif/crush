@@ -31,7 +31,7 @@ func TestJobReport(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
 		t.Parallel()
 		job := finishedJob(t, "echo built", "build it")
-		report := jobReport(job, t.TempDir())
+		report := jobReport(t.Context(), job, t.TempDir())
 		require.Equal(t, job.ID, report.Job)
 		require.Equal(t, "build it", report.Label)
 		require.False(t, report.Failed)
@@ -42,7 +42,7 @@ func TestJobReport(t *testing.T) {
 	t.Run("failure carries the exit code and stderr", func(t *testing.T) {
 		t.Parallel()
 		job := finishedJob(t, "echo oops >&2; exit 3", "")
-		report := jobReport(job, t.TempDir())
+		report := jobReport(t.Context(), job, t.TempDir())
 		require.True(t, report.Failed)
 		require.Contains(t, report.Output, "\nFailed after ")
 		require.Contains(t, report.Output, "Exit code 3")
@@ -52,7 +52,7 @@ func TestJobReport(t *testing.T) {
 
 	t.Run("no output says so", func(t *testing.T) {
 		t.Parallel()
-		report := jobReport(finishedJob(t, "true", "quiet"), t.TempDir())
+		report := jobReport(t.Context(), finishedJob(t, "true", "quiet"), t.TempDir())
 		require.True(t, strings.HasSuffix(report.Output, "no output"), report.Output)
 	})
 }
@@ -101,4 +101,13 @@ func TestReportJobRecordsRunOnce(t *testing.T) {
 	cmds, err = cmdlogService.ListCommands(t.Context(), 10)
 	require.NoError(t, err)
 	require.Len(t, cmds, 1, "exactly once across repeated reports")
+}
+
+func TestJobReportHidesSecrets(t *testing.T) {
+	t.Parallel()
+
+	token := fake("ghp_", 36)
+	report := jobReport(t.Context(), finishedJob(t, "echo GITHUB_TOKEN="+token, "leak"), t.TempDir())
+	require.NotContains(t, report.Output, token)
+	require.Contains(t, noIDs(report.Output), "GITHUB_TOKEN=[REDACTED:github-token]")
 }

@@ -63,6 +63,7 @@ import (
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/proto"
 	"github.com/charmbracelet/crush/internal/pubsub"
+	"github.com/charmbracelet/crush/internal/redact"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/stringext"
 	"github.com/charmbracelet/crush/internal/version"
@@ -126,6 +127,9 @@ type SessionAgentCall struct {
 	FrequencyPenalty *float64
 	PresencePenalty  *float64
 	NonInteractive   bool
+	// MaxSteps ends the run once it has taken this many model steps. Zero
+	// means no limit.
+	MaxSteps int
 
 	// HostContext is what the host application had in view when the
 	// prompt was sent. The model sees it with this prompt only; it is
@@ -218,6 +222,12 @@ type SessionAgentCall struct {
 	// resumed marks a call re-queued after auto-compaction cut its turn
 	// short. Prompt stays the user's request; modelPrompt adds the note.
 	resumed bool
+	// stepsTaken counts the model steps earlier continuations of this call
+	// already used, so MaxSteps bounds the whole turn across compactions.
+	stepsTaken int
+	// overflowRetried marks a call re-queued after the provider rejected the
+	// request as too large, so a second rejection is reported, not retried.
+	overflowRetried bool
 }
 
 // modelPrompt is the prompt text the model and the transcript see.
@@ -1464,6 +1474,10 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall) (resu
 	if call.Model.Model == nil {
 		call.Model = a.models(call.SessionID).Large
 	}
+	if a.cfg != nil {
+		ctx = redact.WithEnabled(ctx, a.cfg.Config().Options.SecretsRedacted())
+	}
+	call.Attachments = hideAttachmentSecrets(ctx, call.Attachments)
 
 	// genCtx/cancel are the run context and its cancel func, created under
 	// the per-session dispatch mutex below so a concurrent Cancel can observe
@@ -1757,7 +1771,6 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall) (resu
 		slog.Debug("Pruned stale tool output from the request",
 			"session_id", call.SessionID, "tokens", pruned)
 	}
-
 	// Prior-turn collapse compares against the turn that STARTED the
 	// run, not the recomputed current turn: drainQueueForStep can fold
 	// a queued prompt mid-run, advancing the positional turn count
@@ -1768,6 +1781,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall) (resu
 	// can't flip a turn mid-window.
 	collapse := a.newTurnCollapse(int64(countUserMessages(msgs)))
 	history, files := a.preparePrompt(ctx, view, largeModel.CatwalkCfg.Capabilities.Vision, largeModel.CatwalkCfg.Capabilities.Audio, collapse, false, call.Attachments...)
+	history = append(a.todoReminder(currentSession.Todos), history...)
 
 	// Per-turn tail augmentation: the turn-context blob and the
 	// vagueness pre-filter's clarify directive. Computed once here —
@@ -1803,6 +1817,10 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall) (resu
 	// and are bounded by the context window, so a multi-step burn at
 	// stable context would never trip a cap read off them.
 	var spentTokens atomic.Int64
+	// stepsThisRun counts steps completed this run. The stream's result
+	// is nil on a streaming-error exit, so requeues read this counter
+	// rather than len(result.Steps).
+	var stepsThisRun atomic.Int64
 	// Written from OnToolCall and read from OnToolResult, which fantasy
 	// invokes concurrently for parallel tool calls.
 	sanitizedToolCalls := csync.NewMap[string, bool]()
@@ -1927,6 +1945,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall) (resu
 					prepared.Messages[i].ProviderOptions = nil
 				}
 			}
+			prepared.Messages = uniqueMessageToolCallIDs(prepared.Messages)
 
 			prepared.Messages = dropEmptyToolMedia(prepared.Messages)
 			prepared.Messages = a.workaroundProviderMediaLimitations(prepared.Messages, largeModel)
@@ -2057,22 +2076,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall) (resu
 			return a.messages.Update(genCtx, *currentAssistant)
 		},
 		OnReasoningEnd: func(id string, reasoning fantasy.ReasoningContent) error {
-			// handle anthropic signature
-			if anthropicData, ok := reasoning.ProviderMetadata[anthropic.Name]; ok {
-				if reasoning, ok := anthropicData.(*anthropic.ReasoningOptionMetadata); ok {
-					currentAssistant.AppendReasoningSignature(id, reasoning.Signature)
-				}
-			}
-			if googleData, ok := reasoning.ProviderMetadata[google.Name]; ok {
-				if reasoning, ok := googleData.(*google.ReasoningMetadata); ok {
-					currentAssistant.AppendThoughtSignature(id, reasoning.Signature, reasoning.ToolID)
-				}
-			}
-			if openaiData, ok := reasoning.ProviderMetadata[openai.Name]; ok {
-				if reasoning, ok := openaiData.(*openai.ResponsesReasoningMetadata); ok {
-					currentAssistant.SetReasoningResponsesData(id, reasoning)
-				}
-			}
+			storeReasoningMetadata(currentAssistant, id, reasoning)
 			currentAssistant.FinishThinking(id)
 			return a.messages.Update(genCtx, *currentAssistant)
 		},
@@ -2170,6 +2174,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall) (resu
 			return createMsgErr
 		},
 		OnStepFinish: func(stepResult fantasy.StepResult) error {
+			stepsThisRun.Add(1)
 			for _, w := range stepResult.Warnings {
 				slog.Warn("Provider warning", "type", w.Type, "message", w.Message)
 			}
@@ -2288,6 +2293,9 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall) (resu
 				}
 				return false
 			},
+			func(steps []fantasy.StepResult) bool {
+				return call.MaxSteps > 0 && call.stepsTaken+len(steps) >= call.MaxSteps
+			},
 		}, evalStepCaps(spentTokens.Load)...),
 	})
 
@@ -2328,6 +2336,49 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall) (resu
 		if settleErr := a.settleTurn(cleanupCtx, currentAssistant, answered, err); settleErr != nil {
 			slog.Error("Failed to settle unanswered tool calls",
 				"session_id", call.SessionID, "error", settleErr)
+		}
+	}
+
+	// stepsSoFar adds this run's completed steps to the count earlier
+	// continuations carried, so a requeue keeps charging the subagent
+	// budget against work already burned.
+	stepsSoFar := call.stepsTaken + int(stepsThisRun.Load())
+
+	// A request the provider rejects as too large would be rejected again
+	// unchanged, so compact the session and retry the turn once. When
+	// compaction cannot run or fails, the provider's error is reported as
+	// for any other failure.
+	overflowRetry := false
+	if err != nil && currentAssistant != nil && !call.overflowRetried &&
+		!a.disableAutoSummarize && isContextOverflow(err) {
+		slog.Warn("Provider rejected the request as too large, compacting",
+			"session_id", call.SessionID, "error", err)
+		a.activeRequests.Del(call.SessionID)
+		_, summarizeErr := a.runSummarize(genCtx, largeModel, call.SessionID, compactTriggerAuto, "", call.ProviderOptions, call.OnAuthRefresh, true)
+		if summarizeErr != nil {
+			slog.Warn("Could not compact after the provider rejected the request as too large",
+				"session_id", call.SessionID, "error", summarizeErr)
+		} else {
+			currentAssistant.FinishThinking("")
+			currentAssistant.AddFinish(message.FinishReasonEndTurn, "Context too large", "Compacted the session and retrying.")
+			// A slow compaction can outlive cleanupCtx's deadline;
+			// the terminal update needs a fresh one.
+			updateCtx, updateCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			updateErr := a.messages.Update(updateCtx, *currentAssistant)
+			updateCancel()
+			if updateErr != nil {
+				return nil, nil, updateErr
+			}
+			existing, _ := a.messageQueue.Get(call.SessionID)
+			call.overflowRetried = true
+			call.resumed = true
+			call.stepsTaken = stepsSoFar
+			// The retry is a new message, not the report.
+			call.Report = nil
+			a.messageQueue.Set(call.SessionID, append(existing, call))
+			shouldSummarize = false
+			overflowRetry = true
+			err = nil
 		}
 	}
 
@@ -2530,8 +2581,11 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall) (resu
 	// A turn cut short for compaction with tool calls still pending is
 	// continued by a queued follow-up, which replies and fires TurnEnd
 	// when it actually finishes.
-	continued := false
-	if shouldSummarize {
+	continued := overflowRetry
+	// A turn that already used its step budget ends here instead of
+	// compacting into a continuation that would exceed it.
+	stepsTaken := stepsSoFar
+	if shouldSummarize && (call.MaxSteps <= 0 || stepsTaken < call.MaxSteps) {
 		a.activeRequests.Del(call.SessionID)
 		_, summarizeErr := a.runSummarize(genCtx, largeModel, call.SessionID, compactTriggerAuto, "", call.ProviderOptions, call.OnAuthRefresh, true)
 		switch {
@@ -2549,6 +2603,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall) (resu
 			existing, _ := a.messageQueue.Get(call.SessionID)
 			call.resumed = true
 			call.softWindowRetried = true
+			call.stepsTaken = stepsTaken
 			// The continuation is a new message, not the report.
 			call.Report = nil
 			// The continuation completes a request that started before
@@ -3354,6 +3409,18 @@ func sessionHeaders(sessionID string, affinityHeaders ...string) map[string]stri
 	return headers
 }
 
+// hideAttachmentSecrets returns attachments with the secrets in the text
+// ones hidden, leaving the caller's slice alone.
+func hideAttachmentSecrets(ctx context.Context, attachments []message.Attachment) []message.Attachment {
+	out := slices.Clone(attachments)
+	for i, a := range out {
+		if a.IsText() {
+			out[i].Content = []byte(redact.Secrets(ctx, string(a.Content)))
+		}
+	}
+	return out
+}
+
 func (a *sessionAgent) createUserMessage(ctx context.Context, call SessionAgentCall, modelContext string) (message.Message, error) {
 	if call.Report != nil {
 		return a.messages.Create(ctx, call.SessionID, message.CreateMessageParams{
@@ -3385,6 +3452,24 @@ func (a *sessionAgent) createUserMessage(ctx context.Context, call SessionAgentC
 // Run-path callers always pass false — including verbatim mode, whose
 // nil collapse must NOT skip the gate: the gate covers boundary and
 // prefix churn in every mode, not just collapse.
+
+// todoReminder returns the system reminder that nudges the main agent
+// toward the todos tool. It is nil once the session has todos, since the
+// reminder would then be false, and for sub-agents, which have no list.
+func (a *sessionAgent) todoReminder(todos []session.PlanItem) []fantasy.Message {
+	if a.isSubAgent || len(todos) > 0 {
+		return nil
+	}
+	return []fantasy.Message{fantasy.NewUserMessage(
+		fmt.Sprintf(
+			"<system_reminder>%s</system_reminder>",
+			`This is a reminder that your todo list is currently empty. DO NOT mention this to the user explicitly because they are already aware.
+If you are working on tasks that would benefit from a todo list please use the "todos" tool to create one.
+If not, please feel free to ignore. Again do not mention this message to the user.`,
+		),
+	)}
+}
+
 func (a *sessionAgent) preparePrompt(ctx context.Context, msgs []message.Message, supportsImages, supportsAudio bool, collapse *turnCollapse, skipPressureGate bool, attachments ...message.Attachment) ([]fantasy.Message, []fantasy.FilePart) {
 	var history []fantasy.Message
 
@@ -3641,7 +3726,9 @@ func (a *sessionAgent) preparePrompt(ctx context.Context, msgs []message.Message
 	// the request otherwise, permanently locking the session.
 	//
 	// Both maps cover only rawMsgs: pre-boundary messages never render,
-	// and a turn boundary cannot split a call from its result.
+	// and a turn boundary cannot split a call from its result. Repeated
+	// call IDs are renamed here so the maps key the IDs that render.
+	rawMsgs = uniqueToolCallIDs(rawMsgs)
 	callNames := make(map[string]string)
 	exemptCalls := make(map[string]bool)
 	// callDropped marks the calls this render drops. Summarize mode
@@ -4525,6 +4612,22 @@ func hasSubstantiveUserMessage(msgs []message.Message) bool {
 	return false
 }
 
+// titleProviderOptions returns the provider_options the user configured for
+// model, so a title call honors them (e.g. turning thinking off) without
+// picking up the reasoning settings a normal run adds. Nil when the agent
+// has no config store.
+func (a *sessionAgent) titleProviderOptions(model Model) fantasy.ProviderOptions {
+	if a.cfg == nil {
+		return nil
+	}
+	cfg := a.cfg.Config()
+	if cfg == nil {
+		return nil
+	}
+	providerCfg, _ := cfg.Providers.Get(model.ModelCfg.Provider)
+	return userProviderOptions(model, providerCfg)
+}
+
 // GenerateTitle generates a session title based on the initial prompt.
 func (a *sessionAgent) GenerateTitle(ctx context.Context, sessionID string, userPrompt string) {
 	ctx, endTitle := a.titles.begin(ctx)
@@ -4605,9 +4708,12 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 		systemPromptPrefix = attempt.model.SystemPromptPrefix
 		agent := newAgent(attempt.model.Model, titlePrompt, tok)
 		// The small and large models may sit on different providers, so
-		// each attempt carries its own provider's session headers.
-		streamCall.Headers = sessionHeaders(sessionID, attempt.model.SessionAffinityHeader)
-		resp, err = agent.Stream(ctx, streamCall)
+		// each attempt carries its own provider's session headers and
+		// provider options.
+		call := streamCall
+		call.Headers = sessionHeaders(sessionID, attempt.model.SessionAffinityHeader)
+		call.ProviderOptions = a.titleProviderOptions(attempt.model)
+		resp, err = agent.Stream(ctx, call)
 		// Title generation is a real model call; count every
 		// attempt's usage — failed attempts burned tokens too.
 		a.recordUsage(sessionID, resp)
@@ -5332,4 +5438,29 @@ func signInAgainMessage(m Model) string {
 	name := cmp.Or(m.ProviderName, m.ModelCfg.Provider)
 	return fmt.Sprintf("Please sign in to %s again. You can also run \"crush login %s --force\".",
 		name, m.ModelCfg.Provider)
+}
+
+// storeReasoningMetadata saves the provider data a finished reasoning block
+// needs to be replayed on later requests.
+func storeReasoningMetadata(msg *message.Message, id string, reasoning fantasy.ReasoningContent) {
+	if anthropicData, ok := reasoning.ProviderMetadata[anthropic.Name]; ok {
+		if meta, ok := anthropicData.(*anthropic.ReasoningOptionMetadata); ok {
+			if meta.Signature != "" {
+				msg.AppendReasoningSignature(id, meta.Signature)
+			}
+			if meta.RedactedData != "" {
+				msg.AppendRedactedReasoning(id, meta.RedactedData)
+			}
+		}
+	}
+	if googleData, ok := reasoning.ProviderMetadata[google.Name]; ok {
+		if meta, ok := googleData.(*google.ReasoningMetadata); ok {
+			msg.AppendThoughtSignature(id, meta.Signature, meta.ToolID)
+		}
+	}
+	if openaiData, ok := reasoning.ProviderMetadata[openai.Name]; ok {
+		if meta, ok := openaiData.(*openai.ResponsesReasoningMetadata); ok {
+			msg.SetReasoningResponsesData(id, meta)
+		}
+	}
 }

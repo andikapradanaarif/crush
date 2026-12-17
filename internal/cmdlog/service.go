@@ -35,7 +35,7 @@ import (
 	"github.com/charmbracelet/crush/internal/db"
 	"github.com/charmbracelet/crush/internal/filepathext"
 	"github.com/charmbracelet/crush/internal/params"
-	"github.com/charmbracelet/crush/internal/redact"
+	"github.com/charmbracelet/crush/internal/redact/scrub"
 	"github.com/charmbracelet/crush/internal/shell"
 	"github.com/charmbracelet/crush/internal/toolclass"
 )
@@ -1625,7 +1625,7 @@ func launderedComponentExit(command string, comps []shell.ComponentCall) (int, b
 // collapsed, redacted (a command can carry a credential inline), and
 // length-bounded so cosmetic respellings share a row.
 func normalizeCommand(command string) string {
-	return truncateRunes(redact.Secrets(strings.Join(strings.Fields(command), " ")), maxCmdNormRunes)
+	return truncateRunes(scrub.Secrets(strings.Join(strings.Fields(command), " ")), maxCmdNormRunes)
 }
 
 // failureHeadline picks the most informative line of a failing run:
@@ -1652,7 +1652,7 @@ func failureHeadline(stderr, stdout string, runErr error) string {
 	if headline == "" && runErr != nil {
 		headline = firstContentLine(runErr.Error())
 	}
-	return truncateRunes(redact.Secrets(ScreenHeadline(headline)), maxHeadlineRunes)
+	return truncateRunes(scrub.Secrets(ScreenHeadline(headline)), maxHeadlineRunes)
 }
 
 // failureSignature is the dedupe key for a failure: the partition +
@@ -1719,8 +1719,8 @@ func firstVerdictLine(s string) string {
 // starve stdout's tokens; candidates must exist on disk, which drops
 // hostnames, module paths, and stale references alike.
 func (s *service) failureFilesJSON(stderr, stdout, cwd string) string {
-	files := s.extractFiles(redact.Secrets(stderr), cwd, nil)
-	files = s.extractFiles(redact.Secrets(stdout), cwd, files)
+	files := s.extractFiles(scrub.Secrets(stderr), cwd, nil)
+	files = s.extractFiles(scrub.Secrets(stdout), cwd, files)
 	data, err := json.Marshal(files)
 	if err != nil {
 		return "[]"

@@ -39,7 +39,7 @@ import (
 	"github.com/charmbracelet/crush/internal/fsext"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/params"
-	"github.com/charmbracelet/crush/internal/redact"
+	"github.com/charmbracelet/crush/internal/redact/scrub"
 	"github.com/charmbracelet/crush/internal/session"
 )
 
@@ -616,7 +616,7 @@ func spanAnchor(lines []string, lineCount map[string]int, pos, dir int) (anchor 
 		if cand == "" {
 			continue
 		}
-		a := redact.Secrets(cand)
+		a := scrub.Secrets(cand)
 		if a == "[REDACTED]" {
 			continue
 		}

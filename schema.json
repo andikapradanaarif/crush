@@ -556,6 +556,14 @@
           "type": "integer",
           "description": "Timeout in seconds for the hook command",
           "default": 30
+        },
+        "on_error": {
+          "type": "string",
+          "enum": [
+            "allow",
+            "deny"
+          ],
+          "description": "What a PreToolUse hook failure (timeout / non-blocking error / command that cannot run) does. allow (default) treats it as no opinion; deny blocks the tool call"
         }
       },
       "additionalProperties": false,
@@ -1143,6 +1151,11 @@
           "description": "Automatically setup LSPs based on root markers",
           "default": true
         },
+        "redact_secrets": {
+          "type": "boolean",
+          "description": "Hide API keys, tokens, passwords, and private keys found in tool output, shell commands, and attachments before they reach the model",
+          "default": true
+        },
         "progress": {
           "type": "boolean",
           "description": "Show indeterminate progress updates during long operations",
@@ -1157,7 +1170,7 @@
             "bell",
             "disabled"
           ],
-          "description": "Notification style to use. Options: auto (default), native, osc, bell, disabled. Auto selects based on environment: native for local sessions, osc for SSH (with automatic OSC 99/777 detection).",
+          "description": "Notification style to use. Options: auto (default), native, osc, bell, disabled. Auto selects based on environment: native for local sessions, osc for SSH (with automatic OSC 99/777/9 detection).",
           "default": "auto"
         },
         "disabled_skills": {
@@ -1337,7 +1350,7 @@
             "sysadmin",
             "plan"
           ],
-          "description": "Mode Crush starts in. yolo and sysadmin skip permission prompts (sysadmin also allows dangerous commands), plan starts the planning agent. The -y and -yy flags and --normal take precedence over yolo and sysadmin. crush run ignores this setting.",
+          "description": "Mode Crush starts in. yolo and sysadmin skip permission prompts (sysadmin also allows dangerous commands), plan starts the planning agent. The -y and -yy flags, --sysadmin, and --normal take precedence over yolo and sysadmin. crush run ignores this setting.",
           "default": "normal"
         }
       },

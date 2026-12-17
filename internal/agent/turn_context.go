@@ -19,7 +19,7 @@ import (
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/notebook"
 	"github.com/charmbracelet/crush/internal/params"
-	"github.com/charmbracelet/crush/internal/redact"
+	"github.com/charmbracelet/crush/internal/redact/scrub"
 	"github.com/charmbracelet/crush/internal/session"
 )
 
@@ -743,7 +743,7 @@ func toolActionTarget(input string) string {
 		}
 		var s string
 		if json.Unmarshal(raw, &s) == nil && s != "" {
-			return redact.Secrets(s)
+			return scrub.Secrets(s)
 		}
 	}
 	return ""

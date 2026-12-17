@@ -33,6 +33,17 @@ import (
 	"gopkg.in/dnaeon/go-vcr.v4/pkg/cassette"
 )
 
+// cassetteTodoReminder renders the todo-reminder user message exactly as
+// todoReminder emits it, for splicing into cassette request bodies.
+func cassetteTodoReminderText(t *testing.T) string {
+	t.Helper()
+	msgs := (&sessionAgent{}).todoReminder(nil)
+	require.Len(t, msgs, 1)
+	text, ok := fantasy.AsMessagePart[fantasy.TextPart](msgs[0].Content[0])
+	require.True(t, ok)
+	return text.Text
+}
+
 func TestPatchCoderCassettes(t *testing.T) {
 	if os.Getenv("CRUSH_PATCH_CASSETTES") != "1" {
 		t.Skip("set CRUSH_PATCH_CASSETTES=1 to rewrite cassettes")
@@ -106,7 +117,10 @@ func TestPatchCoderCassettes(t *testing.T) {
 			require.Equal(t, "system", first["role"])
 			first["content"] = newPrompt
 
-			// Drop the synthetic system_reminder user message.
+			// The todo reminder is a synthetic user message right after
+			// the system prompt on main-agent calls (requests carrying a
+			// tools array). Normalize it: drop stale copies, then insert
+			// the current text at index 1.
 			filtered := msgs[:0]
 			for _, m := range msgs {
 				if mm, ok := m.(map[string]any); ok {
@@ -115,6 +129,10 @@ func TestPatchCoderCassettes(t *testing.T) {
 					}
 				}
 				filtered = append(filtered, m)
+			}
+			if tools, _ := body["tools"].([]any); len(tools) > 0 {
+				reminder := map[string]any{"role": "user", "content": cassetteTodoReminderText(t)}
+				filtered = append(filtered[:1], append([]any{reminder}, filtered[1:]...)...)
 			}
 			body["messages"] = filtered
 

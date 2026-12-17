@@ -300,7 +300,7 @@ func TestMemoryTelemetry_SessionStartHasNoArmLabel(t *testing.T) {
 }
 
 // A credential pasted into a prompt must not persist in plaintext —
-// the same redact.Secrets convention cmdlog applies to stored
+// the same scrub.Secrets convention cmdlog applies to stored
 // commands — and the prompt is bounded so the append-only file's
 // per-record size stays finite.
 func TestMemoryTelemetry_PromptRedactedAndCapped(t *testing.T) {

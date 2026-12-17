@@ -27,23 +27,8 @@ func ResolveActive(ctx context.Context, all []*Skill, configDisabled []string, s
 }
 
 // FilterWithOverrides resolves config and repository toggle precedence before
-// removing skills. Repository enable overrides take precedence over disables.
+// removing skills. A repository-enabled override restores a config-disabled
+// skill; a repository-disabled skill stays hidden even when also enabled.
 func FilterWithOverrides(all []*Skill, configDisabled, repoDisabled, repoEnabled []string) []*Skill {
-	disabled := make(map[string]bool, len(configDisabled)+len(repoDisabled))
-	for _, name := range configDisabled {
-		disabled[name] = true
-	}
-	for _, name := range repoDisabled {
-		disabled[name] = true
-	}
-	for _, name := range repoEnabled {
-		delete(disabled, name)
-	}
-	active := make([]*Skill, 0, len(all))
-	for _, skill := range all {
-		if !disabled[skill.Name] {
-			active = append(active, skill)
-		}
-	}
-	return active
+	return Filter(all, EffectiveDisabled(configDisabled, repoDisabled, repoEnabled))
 }

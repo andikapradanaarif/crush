@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"charm.land/fantasy"
+	"charm.land/fantasy/providers/anthropic"
 	"charm.land/fantasy/providers/google"
 	"charm.land/fantasy/providers/openai"
 	"github.com/stretchr/testify/require"
@@ -452,6 +453,99 @@ func TestToAIMessage_SignedReasoningReplayed(t *testing.T) {
 	replayed := msg.ToAIMessage()
 	require.Len(t, replayed, 1)
 	require.Equal(t, messages[0].Content[1:], replayed[0].Content)
+}
+
+func TestToAIMessage_RedactedReasoningReplayed(t *testing.T) {
+	t.Parallel()
+
+	msg := &Message{Role: Assistant}
+	msg.AppendReasoningContent("r1", "")
+	msg.AppendRedactedReasoning("r1", "opaque")
+	msg.FinishThinking("r1")
+
+	encoded, err := marshalParts(msg.Parts)
+	require.NoError(t, err)
+	parts, err := unmarshalParts(encoded)
+	require.NoError(t, err)
+	msg.Parts = parts
+
+	messages := msg.ToAIMessage()
+	require.Len(t, messages, 1)
+	require.Len(t, messages[0].Content, 1)
+	part, ok := messages[0].Content[0].(fantasy.ReasoningPart)
+	require.True(t, ok)
+	require.Equal(t, &anthropic.ReasoningOptionMetadata{RedactedData: "opaque"}, part.ProviderOptions[anthropic.Name])
+}
+
+func TestToAIMessage_RedactedBlocksStayApart(t *testing.T) {
+	t.Parallel()
+
+	reasoningOptions := func(t *testing.T, msg *Message) []fantasy.ReasoningPart {
+		t.Helper()
+		encoded, err := marshalParts(msg.Parts)
+		require.NoError(t, err)
+		parts, err := unmarshalParts(encoded)
+		require.NoError(t, err)
+		msg.Parts = parts
+
+		var out []fantasy.ReasoningPart
+		for _, part := range msg.ToAIMessage()[0].Content {
+			if reasoning, ok := part.(fantasy.ReasoningPart); ok {
+				out = append(out, reasoning)
+			}
+		}
+		return out
+	}
+
+	t.Run("two redacted blocks", func(t *testing.T) {
+		t.Parallel()
+		msg := &Message{Role: Assistant}
+		msg.AppendReasoningContent("r1", "")
+		msg.AppendRedactedReasoning("r1", "first")
+		msg.FinishThinking("r1")
+		msg.AppendReasoningContent("r2", "")
+		msg.AppendRedactedReasoning("r2", "second")
+		msg.FinishThinking("r2")
+
+		parts := reasoningOptions(t, msg)
+		require.Len(t, parts, 2)
+		require.Equal(t, &anthropic.ReasoningOptionMetadata{RedactedData: "first"}, parts[0].ProviderOptions[anthropic.Name])
+		require.Equal(t, &anthropic.ReasoningOptionMetadata{RedactedData: "second"}, parts[1].ProviderOptions[anthropic.Name])
+	})
+
+	t.Run("thinking then redacted", func(t *testing.T) {
+		t.Parallel()
+		msg := &Message{Role: Assistant}
+		msg.AppendReasoningContent("r1", "hmm")
+		msg.AppendReasoningSignature("r1", "sig")
+		msg.FinishThinking("r1")
+		msg.AppendReasoningContent("r2", "")
+		msg.AppendRedactedReasoning("r2", "opaque")
+		msg.FinishThinking("r2")
+
+		parts := reasoningOptions(t, msg)
+		require.Len(t, parts, 2)
+		require.Equal(t, "hmm", parts[0].Text)
+		require.Equal(t, &anthropic.ReasoningOptionMetadata{Signature: "sig"}, parts[0].ProviderOptions[anthropic.Name])
+		require.Equal(t, &anthropic.ReasoningOptionMetadata{RedactedData: "opaque"}, parts[1].ProviderOptions[anthropic.Name])
+	})
+
+	t.Run("redacted then thinking", func(t *testing.T) {
+		t.Parallel()
+		msg := &Message{Role: Assistant}
+		msg.AppendReasoningContent("r1", "")
+		msg.AppendRedactedReasoning("r1", "opaque")
+		msg.FinishThinking("r1")
+		msg.AppendReasoningContent("r2", "hmm")
+		msg.AppendReasoningSignature("r2", "sig")
+		msg.FinishThinking("r2")
+
+		parts := reasoningOptions(t, msg)
+		require.Len(t, parts, 2)
+		require.Equal(t, &anthropic.ReasoningOptionMetadata{RedactedData: "opaque"}, parts[0].ProviderOptions[anthropic.Name])
+		require.Equal(t, "hmm", parts[1].Text)
+		require.Equal(t, "hmm", msg.ReasoningContent().Thinking, "redacted blocks do not hide visible thinking")
+	})
 }
 
 func TestReasoningMutatorsPreserveReplayData(t *testing.T) {

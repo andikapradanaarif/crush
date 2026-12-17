@@ -1,10 +1,12 @@
 package tools
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"strings"
 
+	"github.com/charmbracelet/crush/internal/redact"
 	"github.com/charmbracelet/crush/internal/shell"
 	"github.com/charmbracelet/crush/internal/stringext"
 	"github.com/charmbracelet/x/ansi"
@@ -49,8 +51,16 @@ func TruncateHeadTail(content string, maxBytes int, prov TruncationProvenance) s
 // written in full to a file under spillDir so the agent can read it
 // back rather than losing it for good; an empty spillDir falls back
 // to the system temp directory, and a failed spill degrades the
-// marker to the re-run hint instead of a path.
-func TruncateOutput(content, spillDir string) string {
+// marker to the re-run hint instead of a path. Secrets in what is
+// kept are hidden before cutting, which could leave pieces of one
+// too short to recognize.
+func TruncateOutput(ctx context.Context, content, spillDir string) string {
+	if len(content) <= MaxOutputLength {
+		return content
+	}
+	content = redact.Window(ctx, content, MaxOutputLength)
+	// Hiding can shrink the content under the cap when placeholders
+	// come out shorter than the secrets they replace.
 	if len(content) <= MaxOutputLength {
 		return content
 	}

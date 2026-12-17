@@ -321,13 +321,16 @@ func (p *Prompt) promptData(ctx context.Context, provider, model string, store *
 	// Deduplicate: user skills override builtins with the same name.
 	allSkills = skills.Deduplicate(allSkills)
 
-	// Resolve overrides before filtering so a repository can re-enable
-	// a skill disabled by config.
-	var repoDisabled, repoEnabled []string
+	// Filter out disabled skills. Repository-scoped overrides merge into
+	// the config list: repo-disabled skills hide even without a config
+	// entry, and a repo-enabled override restores a config-disabled
+	// skill unless the repository also disables it.
+	disabled := cfg.Options.DisabledSkills
 	if p.skillOverrides != nil {
-		repoDisabled, repoEnabled = p.skillOverrides(ctx)
+		repoDisabled, repoEnabled := p.skillOverrides(ctx)
+		disabled = skills.EffectiveDisabled(disabled, repoDisabled, repoEnabled)
 	}
-	allSkills = skills.FilterWithOverrides(allSkills, cfg.Options.DisabledSkills, repoDisabled, repoEnabled)
+	allSkills = skills.Filter(allSkills, disabled)
 
 	if len(allSkills) > 0 {
 		availSkillXML = skills.ToPromptXML(allSkills)

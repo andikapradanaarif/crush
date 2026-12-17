@@ -16,6 +16,7 @@ import (
 	"github.com/charmbracelet/crush/internal/db"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/pubsub"
+	"github.com/charmbracelet/crush/internal/redact"
 	"github.com/charmbracelet/crush/internal/shell"
 	"github.com/stretchr/testify/require"
 )
@@ -390,7 +391,7 @@ func TestTruncateOutputValidUTF8(t *testing.T) {
 	// MaxOutputLength so TruncateOutput must truncate it.
 	content := strings.Repeat("你好世界", MaxOutputLength)
 
-	out := TruncateOutput(content, t.TempDir())
+	out := TruncateOutput(t.Context(), content, t.TempDir())
 	require.True(t, utf8.ValidString(out), "truncated output must stay valid UTF-8")
 	require.Contains(t, out, "truncated at capture")
 }
@@ -398,7 +399,19 @@ func TestTruncateOutputValidUTF8(t *testing.T) {
 func TestTruncateOutputShortContent(t *testing.T) {
 	t.Parallel()
 	content := "short output"
-	require.Equal(t, content, TruncateOutput(content, t.TempDir()))
+	require.Equal(t, content, TruncateOutput(t.Context(), content, t.TempDir()))
+}
+
+func TestTruncateOutputRedactShrink(t *testing.T) {
+	t.Parallel()
+	// A secret larger than its placeholder shrinks the content under
+	// MaxOutputLength once redacted — the head/tail math must recheck
+	// the post-redaction length instead of slicing negative bounds.
+	token := strings.Repeat("a1b2c3", 4000)
+	content := strings.Repeat("x", MaxOutputLength) + "ghp_" + token + strings.Repeat("y", MaxOutputLength)
+	ctx := redact.WithEnabled(t.Context(), true)
+	out := TruncateOutput(ctx, content, t.TempDir())
+	require.NotContains(t, out, token)
 }
 
 func TestTruncateOutputEmoji(t *testing.T) {
@@ -406,7 +419,7 @@ func TestTruncateOutputEmoji(t *testing.T) {
 	// Emoji with ZWJ sequences should not be split.
 	content := strings.Repeat("👨‍👩‍👧‍👦", MaxOutputLength)
 
-	out := TruncateOutput(content, t.TempDir())
+	out := TruncateOutput(t.Context(), content, t.TempDir())
 	require.True(t, utf8.ValidString(out), "truncated output must stay valid UTF-8")
 	require.Contains(t, out, "truncated at capture")
 }
@@ -479,7 +492,7 @@ func TestTruncateOutputANSISafe(t *testing.T) {
 	// Head cut straddles the escape: it must land whole in the
 	// omitted middle, not split into a partial sequence.
 	content := strings.Repeat("x", half-5) + esc + strings.Repeat("y", MaxOutputLength)
-	out := TruncateOutput(content, t.TempDir())
+	out := TruncateOutput(t.Context(), content, t.TempDir())
 	require.True(t, utf8.ValidString(out))
 	parts := strings.SplitN(out, "\n\n... [", 2)
 	require.Len(t, parts, 2)
@@ -490,7 +503,7 @@ func TestTruncateOutputANSISafe(t *testing.T) {
 	total := MaxOutputLength * 2
 	tailStart := total - half
 	content = strings.Repeat("z", tailStart-3) + esc + strings.Repeat("w", total-tailStart+3-len(esc))
-	out = TruncateOutput(content, t.TempDir())
+	out = TruncateOutput(t.Context(), content, t.TempDir())
 	parts = strings.SplitN(out, "] ...\n\n", 2)
 	require.Len(t, parts, 2)
 	tail := parts[1]
@@ -987,6 +1000,21 @@ func TestBashTool_YoloModeBlocksDangerousCommandsWithoutPrompting(t *testing.T) 
 	case p := <-prompts:
 		t.Fatalf("yolo mode must not prompt, but got a request for %q", p.Payload.Description)
 	default:
+	}
+}
+
+// A blocked command is refused inside `sh -c` and `bash -c` as well.
+func TestBashTool_YoloModeBlocksDangerousCommandsInShellScripts(t *testing.T) {
+	for _, command := range []string{"sh -c 'touch ran; ifconfig --help'", "bash -c \"ifconfig --help\""} {
+		t.Run(command, func(t *testing.T) {
+			tool, _, ctx, workingDir := newModeBashTool(t, permission.PermissionModeYolo)
+
+			resp := runBashTool(t, tool, ctx, BashParams{Description: "shell script", Command: command})
+
+			require.True(t, resp.IsError)
+			require.Contains(t, resp.Content, "ifconfig is a dangerous command")
+			require.NoFileExists(t, filepath.Join(workingDir, "ran"))
+		})
 	}
 }
 
