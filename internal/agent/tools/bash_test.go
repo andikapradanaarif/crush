@@ -16,6 +16,7 @@ import (
 	"github.com/charmbracelet/crush/internal/db"
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/pubsub"
+	"github.com/charmbracelet/crush/internal/redact"
 	"github.com/charmbracelet/crush/internal/shell"
 	"github.com/stretchr/testify/require"
 )
@@ -399,6 +400,18 @@ func TestTruncateOutputShortContent(t *testing.T) {
 	t.Parallel()
 	content := "short output"
 	require.Equal(t, content, TruncateOutput(t.Context(), content, t.TempDir()))
+}
+
+func TestTruncateOutputRedactShrink(t *testing.T) {
+	t.Parallel()
+	// A secret larger than its placeholder shrinks the content under
+	// MaxOutputLength once redacted — the head/tail math must recheck
+	// the post-redaction length instead of slicing negative bounds.
+	token := strings.Repeat("a1b2c3", 4000)
+	content := strings.Repeat("x", MaxOutputLength) + "ghp_" + token + strings.Repeat("y", MaxOutputLength)
+	ctx := redact.WithEnabled(t.Context(), true)
+	out := TruncateOutput(ctx, content, t.TempDir())
+	require.NotContains(t, out, token)
 }
 
 func TestTruncateOutputEmoji(t *testing.T) {

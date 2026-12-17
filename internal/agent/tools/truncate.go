@@ -59,6 +59,11 @@ func TruncateOutput(ctx context.Context, content, spillDir string) string {
 		return content
 	}
 	content = redact.Window(ctx, content, MaxOutputLength)
+	// Hiding can shrink the content under the cap when placeholders
+	// come out shorter than the secrets they replace.
+	if len(content) <= MaxOutputLength {
+		return content
+	}
 	half := MaxOutputLength / 2
 	headEnd := stringext.CutANSISafeLeft(content, half)
 	tailStart := stringext.CutANSISafeRight(content, len(content)-half)

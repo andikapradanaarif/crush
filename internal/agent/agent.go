@@ -1817,6 +1817,10 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall) (resu
 	// and are bounded by the context window, so a multi-step burn at
 	// stable context would never trip a cap read off them.
 	var spentTokens atomic.Int64
+	// stepsThisRun counts steps completed this run. The stream's result
+	// is nil on a streaming-error exit, so requeues read this counter
+	// rather than len(result.Steps).
+	var stepsThisRun atomic.Int64
 	// Written from OnToolCall and read from OnToolResult, which fantasy
 	// invokes concurrently for parallel tool calls.
 	sanitizedToolCalls := csync.NewMap[string, bool]()
@@ -2170,6 +2174,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall) (resu
 			return createMsgErr
 		},
 		OnStepFinish: func(stepResult fantasy.StepResult) error {
+			stepsThisRun.Add(1)
 			for _, w := range stepResult.Warnings {
 				slog.Warn("Provider warning", "type", w.Type, "message", w.Message)
 			}
@@ -2334,6 +2339,11 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall) (resu
 		}
 	}
 
+	// stepsSoFar adds this run's completed steps to the count earlier
+	// continuations carried, so a requeue keeps charging the subagent
+	// budget against work already burned.
+	stepsSoFar := call.stepsTaken + int(stepsThisRun.Load())
+
 	// A request the provider rejects as too large would be rejected again
 	// unchanged, so compact the session and retry the turn once. When
 	// compaction cannot run or fails, the provider's error is reported as
@@ -2351,12 +2361,18 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall) (resu
 		} else {
 			currentAssistant.FinishThinking("")
 			currentAssistant.AddFinish(message.FinishReasonEndTurn, "Context too large", "Compacted the session and retrying.")
-			if updateErr := a.messages.Update(cleanupCtx, *currentAssistant); updateErr != nil {
+			// A slow compaction can outlive cleanupCtx's deadline;
+			// the terminal update needs a fresh one.
+			updateCtx, updateCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			updateErr := a.messages.Update(updateCtx, *currentAssistant)
+			updateCancel()
+			if updateErr != nil {
 				return nil, nil, updateErr
 			}
 			existing, _ := a.messageQueue.Get(call.SessionID)
 			call.overflowRetried = true
 			call.resumed = true
+			call.stepsTaken = stepsSoFar
 			// The retry is a new message, not the report.
 			call.Report = nil
 			a.messageQueue.Set(call.SessionID, append(existing, call))
@@ -2568,10 +2584,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall) (resu
 	continued := overflowRetry
 	// A turn that already used its step budget ends here instead of
 	// compacting into a continuation that would exceed it.
-	stepsTaken := call.stepsTaken
-	if result != nil {
-		stepsTaken += len(result.Steps)
-	}
+	stepsTaken := stepsSoFar
 	if shouldSummarize && (call.MaxSteps <= 0 || stepsTaken < call.MaxSteps) {
 		a.activeRequests.Del(call.SessionID)
 		_, summarizeErr := a.runSummarize(genCtx, largeModel, call.SessionID, compactTriggerAuto, "", call.ProviderOptions, call.OnAuthRefresh, true)
