@@ -19,6 +19,7 @@ import (
 	"github.com/charmbracelet/crush/internal/index"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/notebook"
+	"github.com/charmbracelet/crush/internal/redact"
 	"github.com/charmbracelet/crush/internal/toolclass"
 )
 
@@ -1129,10 +1130,14 @@ func (a *sessionAgent) verificationRetrySection(t *edgeTrigger) string {
 	}
 	workingDir := ""
 	spillDir := ""
+	ctx := context.Background()
 	if a.configStore != nil {
 		workingDir = a.configStore.WorkingDir()
 		if cfg := a.configStore.Config(); cfg != nil && cfg.Options != nil {
 			spillDir = cfg.Options.DataDirectory
+			// The prompt path carries no run context — rebuild the
+			// redact flag the run context would have carried.
+			ctx = redact.WithEnabled(ctx, cfg.Options.SecretsRedacted())
 		}
 	}
 	var b strings.Builder
@@ -1157,7 +1162,7 @@ func (a *sessionAgent) verificationRetrySection(t *edgeTrigger) string {
 		if out == "" {
 			out = f.check.Detail
 		}
-		b.WriteString(tools.TruncateOutput(out, spillDir))
+		b.WriteString(tools.TruncateOutput(ctx, out, spillDir))
 		b.WriteString("\n</check>\n")
 	}
 	// The escape valve (#259): without it the retry reads as an

@@ -1310,45 +1310,11 @@ func createTransport(ctx context.Context, cfg *config.ConfigStore, name string, 
 			return nil, nil, fmt.Errorf("mcp http config requires a non-empty 'url' field")
 		}
 
-		// OAuth-enabled HTTP transport. The handler persists the token
-		// (and the client registration/endpoints needed to refresh it)
-		// on every exchange and refresh via this saver.
 		if m.OAuth {
-			tokenSaver := func(tok *oauth.Token) {
-				if err := cfg.SetConfigField(config.ScopeGlobal, fmt.Sprintf("mcp.%s.oauth_token", name), tok); err != nil {
-					slog.Warn("Failed to persist MCP OAuth token", "name", name, "error", err)
-				} else {
-					slog.Info("Persisted MCP OAuth token", "name", name)
-				}
+			oauthHandler, err := newOAuthHandler(ctx, cfg, name, url, m, resolver)
+			if err != nil {
+				return nil, nil, err
 			}
-
-			// A pre-registered client is required for servers that do not
-			// support dynamic client registration (e.g. GitHub, Slack).
-			// Resolve the credentials through the shell like other config
-			// values so $VAR and $(cmd) work.
-			var preregistered *oauth.OAuthClient
-			if strings.TrimSpace(m.OAuthClientID) != "" {
-				clientID, err := resolver.ResolveValue(m.OAuthClientID)
-				if err != nil {
-					return nil, nil, fmt.Errorf("oauth_client_id: %w", err)
-				}
-				clientSecret, err := resolver.ResolveValue(m.OAuthClientSecret)
-				if err != nil {
-					return nil, nil, fmt.Errorf("oauth_client_secret: %w", err)
-				}
-				preregistered = &oauth.OAuthClient{
-					ClientID:     strings.TrimSpace(clientID),
-					ClientSecret: strings.TrimSpace(clientSecret),
-				}
-			}
-
-			// Normalize trailing slash for PRM discovery compatibility.
-			normalizedURL := strings.TrimSuffix(url, "/")
-			oauthHandler, oauthErr := mcpoauth.NewHandler(name, normalizedURL, m.OAuthToken, preregistered, tokenSaver, mcpoauth.IsInteractive(ctx), m.OAuthCallbackPort)
-			if oauthErr != nil {
-				return nil, nil, fmt.Errorf("failed to create OAuth handler for mcp %q: %w", name, oauthErr)
-			}
-			authURLs.Set(name, oauthHandler)
 			return &mcp.StreamableClientTransport{
 				Endpoint:     url,
 				OAuthHandler: oauthHandler,
@@ -1389,39 +1355,11 @@ func createTransport(ctx context.Context, cfg *config.ConfigStore, name string, 
 		// injects bearer tokens and handles 401-triggered authorization.
 		// Based on Bruno Krugel's oauthRoundTripper from PR #3396.
 		if m.OAuth {
-			tokenSaver := func(tok *oauth.Token) {
-				if err := cfg.SetConfigField(config.ScopeGlobal, fmt.Sprintf("mcp.%s.oauth_token", name), tok); err != nil {
-					slog.Warn("Failed to persist MCP OAuth token", "name", name, "error", err)
-				} else {
-					slog.Info("Persisted MCP OAuth token", "name", name)
-				}
+			oauthHandler, err = newOAuthHandler(ctx, cfg, name, url, m, resolver)
+			if err != nil {
+				return nil, nil, err
 			}
-
-			var preregistered *oauth.OAuthClient
-			if strings.TrimSpace(m.OAuthClientID) != "" {
-				clientID, err := resolver.ResolveValue(m.OAuthClientID)
-				if err != nil {
-					return nil, nil, fmt.Errorf("oauth_client_id: %w", err)
-				}
-				clientSecret, err := resolver.ResolveValue(m.OAuthClientSecret)
-				if err != nil {
-					return nil, nil, fmt.Errorf("oauth_client_secret: %w", err)
-				}
-				preregistered = &oauth.OAuthClient{
-					ClientID:     strings.TrimSpace(clientID),
-					ClientSecret: strings.TrimSpace(clientSecret),
-				}
-			}
-
-			// Normalize trailing slash for PRM discovery compatibility.
-			normalizedURL := strings.TrimSuffix(url, "/")
-			handler, oauthErr := mcpoauth.NewHandler(name, normalizedURL, m.OAuthToken, preregistered, tokenSaver, mcpoauth.IsInteractive(ctx), m.OAuthCallbackPort)
-			if oauthErr != nil {
-				return nil, nil, fmt.Errorf("failed to create OAuth handler for mcp %q: %w", name, oauthErr)
-			}
-			oauthHandler = handler
-			authURLs.Set(name, handler)
-			transport = newOAuthRoundTripper(handler, transport)
+			transport = newOAuthRoundTripper(oauthHandler, transport)
 		}
 
 		client := &http.Client{Transport: transport}
@@ -1512,6 +1450,8 @@ func hasUsableToken(tok *oauth.Token) bool {
 // is missing, no longer valid, or cannot be refreshed. This covers:
 //   - invalid_grant: expired or revoked refresh tokens
 //   - invalid_client: deleted or deactivated client registrations
+//   - unauthorized_client: servers (e.g. Atlassian) that report a dead
+//     refresh token this way instead of invalid_grant
 //   - "no token available": the handler had no cached token to use
 //   - interactive authorization was required but withheld during startup
 func isOAuthInitErr(err error) bool {
@@ -1520,11 +1460,14 @@ func isOAuthInitErr(err error) bool {
 	}
 	var rErr *oauth2.RetrieveError
 	if errors.As(err, &rErr) {
-		return rErr.ErrorCode == "invalid_grant" || rErr.ErrorCode == "invalid_client"
+		return rErr.ErrorCode == "invalid_grant" ||
+			rErr.ErrorCode == "invalid_client" ||
+			rErr.ErrorCode == "unauthorized_client"
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "invalid_grant") ||
 		strings.Contains(msg, "invalid_client") ||
+		strings.Contains(msg, "unauthorized_client") ||
 		strings.Contains(msg, "no token available")
 }
 

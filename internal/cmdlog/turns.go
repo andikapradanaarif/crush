@@ -20,7 +20,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/crush/internal/db"
-	"github.com/charmbracelet/crush/internal/redact"
+	"github.com/charmbracelet/crush/internal/redact/scrub"
 	"github.com/charmbracelet/crush/internal/toolclass"
 )
 
@@ -731,8 +731,8 @@ func (s *service) buildHunkAdded(ctx context.Context, v *captureView, raw map[st
 func boundHunkEdits(edits []HunkEdit, budget int) ([]HunkEdit, bool) {
 	var kept []HunkEdit
 	for _, e := range edits {
-		e.Old = redact.Secrets(e.Old)
-		e.New = redact.Secrets(e.New)
+		e.Old = scrub.Secrets(e.Old)
+		e.New = scrub.Secrets(e.New)
 		cost := len([]rune(e.Old)) + len([]rune(e.New))
 		if cost <= budget {
 			budget -= cost
@@ -967,7 +967,7 @@ func captureHunkCell(fr hunkFileRead, path string, recs []HunkSpan, later, stale
 		e.State = hunkRegionUnknown
 	default:
 		lines := strings.Split(
-			redact.SecretsLinePreserving(string(fr.data)), "\n")
+			scrub.SecretsLinePreserving(string(fr.data)), "\n")
 		var adj [][2]int
 		for _, r := range recs {
 			span, moved, drifted := reanchorSpan(lines, r)

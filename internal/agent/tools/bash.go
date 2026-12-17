@@ -360,7 +360,7 @@ func NewBashTool(lspManager *lsp.Manager, permissions permission.Service, workin
 			if err != nil {
 				return fantasy.NewTextErrorResponse(err.Error()), nil
 			}
-			reporter := newProgressReporter(progress, sessionID, call.ID)
+			reporter := newProgressReporter(ctx, progress, sessionID, call.ID)
 			shellOpts := &shell.Options{
 				WorkingDir: execWorkingDir,
 				BlockFuncs: blocksToUse,
@@ -452,7 +452,7 @@ func executeBashCommand(ctx context.Context, params BashParams, shellOpts *shell
 			exitCode := shell.ExitCode(execErr)
 			recordRun(ctx, cmdLog, sessionID, toolCallID, bgShell, stdout, stderr, execErr)
 
-			stdout = formatOutput(stdout, stderr, execErr, spillDir)
+			stdout = formatOutput(ctx, stdout, stderr, execErr, spillDir)
 			stdout += lspDiagnosticsForFailure(params.Command, exitCode, interrupted, lspManager)
 
 			metadata := BashResponseMetadata{
@@ -557,7 +557,7 @@ wait:
 		exitCode := shell.ExitCode(execErr)
 		recordRun(ctx, cmdLog, sessionID, toolCallID, bgShell, stdout, stderr, execErr)
 
-		stdout = formatOutput(stdout, stderr, execErr, spillDir)
+		stdout = formatOutput(ctx, stdout, stderr, execErr, spillDir)
 		stdout += lspDiagnosticsForFailure(params.Command, exitCode, interrupted, lspManager)
 
 		metadata := BashResponseMetadata{
@@ -656,9 +656,9 @@ func lspDiagnosticsForFailure(command string, exitCode int, interrupted bool, ls
 }
 
 // formatOutput joins stdout, stderr, and how the command ended.
-func formatOutput(stdout, stderr string, execErr error, spillDir string) string {
-	stdout = TruncateOutput(stdout, spillDir)
-	stderr = TruncateOutput(stderr, spillDir)
+func formatOutput(ctx context.Context, stdout, stderr string, execErr error, spillDir string) string {
+	stdout = TruncateOutput(ctx, stdout, spillDir)
+	stderr = TruncateOutput(ctx, stderr, spillDir)
 
 	errorMessage := stderr
 	if status := shell.Describe(execErr); status != "" {

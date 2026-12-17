@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/crush/internal/cmdlog"
-	"github.com/charmbracelet/crush/internal/redact"
+	"github.com/charmbracelet/crush/internal/redact/scrub"
 )
 
 // memoryTelemetryHoldoutRate is the fraction of opted-in sessions
@@ -132,7 +132,7 @@ func (t *memoryTelemetry) recordTurn(sessionID, prompt string, sections []string
 	// credential pasted into a prompt still must not persist in
 	// plaintext. Redact before truncating so a secret can't be
 	// split mid-pattern.
-	prompt = truncateTailText(redact.Secrets(prompt), memoryTelemetryPromptRunes)
+	prompt = truncateTailText(scrub.Secrets(prompt), memoryTelemetryPromptRunes)
 	t.mu.Lock()
 	needStart := !t.seen[sessionID]
 	t.mu.Unlock()

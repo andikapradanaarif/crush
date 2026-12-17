@@ -1248,6 +1248,87 @@ func TestPreparePrompt_BundledResultsAcrossAssistants(t *testing.T) {
 		"each result must be emitted exactly once, next to its assistant")
 }
 
+func TestPreparePrompt_RenamesDuplicateToolCallIDs(t *testing.T) {
+	// A provider that reuses a tool call ID, within one assistant message or
+	// across turns, must keep every call and answer each exactly once under
+	// a unique ID.
+	env := testEnv(t)
+	sa := testSessionAgent(env, nil, nil, "test prompt")
+	agent := sa.(*sessionAgent)
+
+	ctx := t.Context()
+	sess, err := env.sessions.Create(ctx, "test")
+	require.NoError(t, err)
+
+	create := func(role message.MessageRole, parts ...message.ContentPart) {
+		t.Helper()
+		_, err := env.messages.Create(ctx, sess.ID, message.CreateMessageParams{Role: role, Parts: parts})
+		require.NoError(t, err)
+	}
+	create(message.Assistant,
+		message.ToolCall{ID: "call_1", Name: "bash", Input: `{"n":1}`, Finished: true},
+		message.ToolCall{ID: "call_1", Name: "bash", Input: `{"n":2}`, Finished: true},
+	)
+	create(message.Tool,
+		message.ToolResult{ToolCallID: "call_1", Name: "bash", Content: "first"},
+		message.ToolResult{ToolCallID: "call_1", Name: "bash", Content: "second"},
+	)
+	create(message.Assistant,
+		message.ToolCall{ID: "call_1", Name: "bash", Input: `{"n":3}`, Finished: true},
+	)
+	create(message.Tool,
+		message.ToolResult{ToolCallID: "call_1", Name: "bash", Content: "third"},
+	)
+
+	msgs, err := env.messages.List(ctx, sess.ID)
+	require.NoError(t, err)
+
+	history, _ := agent.preparePrompt(ctx, msgs, false, false, nil, false)
+
+	requireToolCallAdjacency(t, history)
+
+	var callIDs []string
+	inputByID := make(map[string]string)
+	resultByID := make(map[string]string)
+	resultCount := make(map[string]int)
+	for _, msg := range history {
+		for _, part := range msg.Content {
+			if tc, ok := fantasy.AsMessagePart[fantasy.ToolCallPart](part); ok {
+				callIDs = append(callIDs, tc.ToolCallID)
+				inputByID[tc.ToolCallID] = tc.Input
+			}
+			if tr, ok := fantasy.AsMessagePart[fantasy.ToolResultPart](part); ok {
+				resultCount[tr.ToolCallID]++
+				if text, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentText](tr.Output); ok {
+					resultByID[tr.ToolCallID] = text.Text
+				}
+			}
+		}
+	}
+	require.Len(t, callIDs, 3, "every tool call must be kept")
+	require.Len(t, inputByID, 3, "tool call IDs must be unique")
+	require.Equal(t, "call_1", callIDs[0], "the first use keeps its ID")
+	for _, id := range callIDs {
+		require.Equal(t, 1, resultCount[id], "call %q must have exactly one result", id)
+	}
+	require.Len(t, resultCount, 3, "no result may point at an unknown call")
+	for i, want := range []struct{ input, result string }{
+		{`{"n":1}`, "first"},
+		{`{"n":2}`, "second"},
+		{`{"n":3}`, "third"},
+	} {
+		require.Equal(t, want.input, inputByID[callIDs[i]])
+		require.Equal(t, want.result, resultByID[callIDs[i]],
+			"result must be paired with its own call")
+	}
+
+	for _, m := range msgs {
+		for _, tc := range m.ToolCalls() {
+			require.Equal(t, "call_1", tc.ID, "stored messages must not be mutated")
+		}
+	}
+}
+
 func TestPreparePrompt_DropsOrphanedToolResults(t *testing.T) {
 	// A tool result whose call is not in the history (e.g. the assistant
 	// message was cut off by a session summary) must be dropped instead of
@@ -1475,4 +1556,23 @@ func TestMarkLastToolForCacheLeavesSharedToolsUntouched(t *testing.T) {
 	require.Equal(t, opts, marked[0].ProviderOptions())
 	require.Nil(t, first.ProviderOptions())
 	require.Nil(t, second.ProviderOptions())
+}
+
+func TestTodoReminderOnlyWhenEmpty(t *testing.T) {
+	t.Parallel()
+
+	env := testEnv(t)
+	agent := testSessionAgent(env, nil, nil, "test prompt").(*sessionAgent)
+
+	reminder := agent.todoReminder(nil)
+	require.Len(t, reminder, 1)
+	text, ok := fantasy.AsMessagePart[fantasy.TextPart](reminder[0].Content[0])
+	require.True(t, ok)
+	require.Contains(t, text.Text, "todo list is currently empty")
+
+	todos := []session.PlanItem{{Content: "ship it", Status: session.PlanItemPending}}
+	require.Empty(t, agent.todoReminder(todos))
+
+	agent.isSubAgent = true
+	require.Empty(t, agent.todoReminder(nil))
 }
